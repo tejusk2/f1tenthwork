@@ -53,7 +53,8 @@ def generate_launch_description():
         package='joy_teleop',
         executable='joy_teleop',
         name='joy_teleop',
-        parameters=[LaunchConfiguration('joy_config')]
+        parameters=[LaunchConfiguration('joy_config')],
+        remappings=[('/teleop','/drive')]
     )
 
     # finalize
