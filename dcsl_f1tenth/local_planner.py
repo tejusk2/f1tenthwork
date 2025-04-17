@@ -8,7 +8,7 @@ BASEDIR = os.path.abspath(os.path.join(os.path.dirname(__file__),'..'))
 import rclpy
 from rclpy.node import Node
 
-from nav_msgs.msg import OccupancyGrid, Path
+from nav_msgs.msg import OccupancyGrid, Path, Odometry
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from tf2_ros import TransformListener, Buffer
 from tf2_ros.transform_broadcaster import TransformBroadcaster
@@ -29,6 +29,7 @@ class LocalPlanner(Node):
         super().__init__('local_planner')
 
         self.create_subscription(OccupancyGrid, '/map', self.map_callback, 1)
+        self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
 
         # TF buffer and listener
         self.tf_buffer = Buffer()
@@ -40,19 +41,22 @@ class LocalPlanner(Node):
         self.planned_traj_pub = self.create_publisher(Trajectory, '/planner_traj', 1)
 
         # Timer to periodically publish path
-        self.timer = self.create_timer(0.1, self.update_traj)  # 10 Hz
+        self.timer = self.create_timer(1/10, self.update_traj)
+        self.map = None
+        self.odom = None
 
-        # TODO format?
-        self.global_trajectory = None
-
-        # TODO fix this
         with open(os.path.join(BASEDIR,'asset/track.p'), 'rb') as f:
             self.track = pickle.load(f)
 
     def map_callback(self, msg: OccupancyGrid):
         self.map = msg
+    def odom_callback(self, msg: Odometry):
+        self.odom = msg
 
     def update_traj(self):
+        if (self.odom is None):
+            self.get_logger().info('map or odom not ready')
+            return
         try:
             # Lookup transform from map to base_link
             now = rclpy.time.Time()
@@ -68,8 +72,7 @@ class LocalPlanner(Node):
             # pose: x: forward, y:left, z:up
 
             # For now, we’ll assume speed to a constant (e.g., 1.0). Replace as needed.
-            # TODO get actual speed from odometry?
-            speed = 1.0
+            speed = self.odom.twist.twist.linear.x
 
             traj_points = self.plan(x, y, yaw, speed)
 
@@ -87,6 +90,7 @@ class LocalPlanner(Node):
                 point.pose.orientation.z = qz
                 point.pose.orientation.w = qw
                 point.longitudinal_velocity_mps = speed
+                traj_msg.points.append(point)
             self.planned_traj_pub.publish(traj_msg)
 
             # Convert to nav_msgs/Path
@@ -112,12 +116,23 @@ class LocalPlanner(Node):
         Should return a list of (x, y, heading, speed) tuples representing the trajectory.
         The trajectory does not have to start at vehicle current location
         """
-        #xx = x + np.cos(heading) * speed * np.linspace(0,1)
-        #yy = y + np.sin(heading) * speed * np.linspace(0,1)
-        xx = self.track.r[:,0]
-        yy = self.track.r[:,1]
-        traj = np.vstack([xx,yy,heading*np.ones_like(xx), speed*np.ones_like(yy)]).T
-        return traj
+        dist = np.abs(self.track.r[:,0] - x) + np.abs(self.track.r[:,1] - y)
+        min_idx = np.argmin(dist)
+        if (min_idx + 500 > self.track.r.shape[0]):
+            remain = 500 - (self.track.r.shape[0] - min_idx) + 1
+            xx = np.hstack([ self.track.r[min_idx:-1,0], self.track.r[:remain,0] ])
+            yy = np.hstack([ self.track.r[min_idx:-1,1], self.track.r[:remain,1] ])
+            vv = np.hstack([ self.track.vv[min_idx:-1], self.track.vv[:remain] ])
+            hh = np.hstack([ self.track.raceline_headings[min_idx:-1], self.track.raceline_headings[:remain] ])
+            traj = np.vstack([xx,yy,hh, vv]).T
+            return traj
+        else:
+            xx = self.track.r[min_idx:min_idx+500,0]
+            yy = self.track.r[min_idx:min_idx+500,1]
+            vv = self.track.vv[min_idx:min_idx+500]
+            hh = self.track.raceline_headings[min_idx:min_idx+500]
+            traj = np.vstack([xx,yy,hh, vv]).T
+            return traj
 
 
 def main(args=None):
