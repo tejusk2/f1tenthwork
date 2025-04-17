@@ -1,4 +1,10 @@
 import numpy as np
+import os
+import sys
+import pickle
+global BASEDIR
+BASEDIR = os.path.abspath(os.path.join(os.path.dirname(__file__),'..'))
+
 import rclpy
 from rclpy.node import Node
 
@@ -13,6 +19,8 @@ from autoware_auto_planning_msgs.msg import Trajectory, TrajectoryPoint
 import tf_transformations
 import math
 from builtin_interfaces.msg import Time
+
+from VipPathOptimization.MapTrack import MapTrack
 
 
 class LocalPlanner(Node):
@@ -36,6 +44,10 @@ class LocalPlanner(Node):
 
         # TODO format?
         self.global_trajectory = None
+
+        # TODO fix this
+        with open(os.path.join(BASEDIR,'asset/track.p'), 'rb') as f:
+            self.track = pickle.load(f)
 
     def map_callback(self, msg: OccupancyGrid):
         self.map = msg
@@ -74,14 +86,14 @@ class LocalPlanner(Node):
                 point.pose.orientation.y = qy
                 point.pose.orientation.z = qz
                 point.pose.orientation.w = qw
-                point.velocity.linear.x = speed
+                point.longitudinal_velocity_mps = speed
             self.planned_traj_pub.publish(traj_msg)
 
             # Convert to nav_msgs/Path
             path_msg = Path()
             path_msg.header.frame_id = "map"
             path_msg.header.stamp = self.get_clock().now().to_msg()
-            for px, py in traj_points:
+            for px, py, heading, speed in traj_points:
                 pose = PoseStamped()
                 pose.header = path_msg.header
                 pose.pose.position.x = px
@@ -100,8 +112,10 @@ class LocalPlanner(Node):
         Should return a list of (x, y, heading, speed) tuples representing the trajectory.
         The trajectory does not have to start at vehicle current location
         """
-        xx = x + np.cos(heading) * speed * np.linspace(0,1)
-        yy = y + np.sin(heading) * speed * np.linspace(0,1)
+        #xx = x + np.cos(heading) * speed * np.linspace(0,1)
+        #yy = y + np.sin(heading) * speed * np.linspace(0,1)
+        xx = self.track.r[:,0]
+        yy = self.track.r[:,1]
         traj = np.vstack([xx,yy,heading*np.ones_like(xx), speed*np.ones_like(yy)]).T
         return traj
 
