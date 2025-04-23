@@ -24,7 +24,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'local_planner = dcsl_f1tenth.local_planner:main'
+            'local_planner = dcsl_f1tenth.local_planner:main',
             'pure_pursuit_controller = dcsl_f1tenth.pure_pursuit_controller:main'
         ],
     },
