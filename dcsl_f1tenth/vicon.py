@@ -1,6 +1,7 @@
 # Interface for VICON UDB Object Stream
 # Parse Vicon UDP Object Stream, supports multiple objects on SINGLE port
 # publish vicon pose with interpolated twist as an Odometry msg, frame: vicon -> vicon/obj_name_odom
+# NOTE, the objects tracked by vicon can't change while this node is running.
 import socket
 from time import time,sleep
 from struct import unpack
@@ -10,7 +11,8 @@ from threading import Lock,Event
 import pickle
 import numpy as np
 import threading
-from numeric_velocity import quad_fit_functional
+import re
+import queue
 
 import rclpy
 from rclpy.node import Node
@@ -21,16 +23,45 @@ class Vicon(Node):
     def __init__(self):
         super().__init__('vicon')
         self.publisher_vec = {}
-        self.vi = __Vicon(daemon=True)
+        self.obj_name_to_topic_name = {}
+        self.vi = _Vicon(daemon=True)
+        self.vi.getViconUpdate()
+        sleep(0.1)
+        self.setup()
+        self.publisher = self.create_publisher(Odometry, '/my_topic', 10)
         self.vi.updateCallback = self.publish
+        self.last_update = time()
+
+    def setup(self):
+        ''' create the topic publishers '''
+        for i in range(self.vi.obj_count):
+            obj_name = self.vi.getItemName(i)
+            if not obj_name in self.publisher_vec.keys():
+                try:
+                    topic_name = f'/vicon/{obj_name}'
+                    self.obj_name_to_topic_name[obj_name] = topic_name
+                    self.publisher_vec[obj_name] = self.create_publisher(Odometry, topic_name, 10)
+                except rclpy.exceptions.InvalidTopicNameException as e:
+                    self.get_logger().warning(str(e))
+                    legal_pattern = re.compile(r'[^a-zA-Z0-9_~{}]')
+                    sanitized_name = legal_pattern.sub('_', obj_name)
+                    if sanitized_name[0] in '0123456789':
+                        sanitized_name = 'n' + sanitized_name
+                    topic_name = f'/vicon/{sanitized_name}'
+                    self.obj_name_to_topic_name[obj_name] = topic_name
+                    self.get_logger().warning('we are renaming the topic, topic name will NOT match vicon object name')
+                    self.publisher_vec[obj_name] = self.create_publisher(Odometry, topic_name, 10)
+
+                self.get_logger().info(f' now publishing {topic_name} ')
+
 
     def publish(self):
-        for i in self.vi.obj_count:
-            obj_name = self.getItemName(i)
-            if not obj_name in self.publisher_vec.keys():
-                self.publisher_vec[obj_name] = self.create_publisher(Odometry, f'/vicon/{obj_name}', 10)
+        print( 1.0/ (time() - self.last_update))
+        self.last_update = time()
+        for i in range(self.vi.obj_count):
             # according to https://help.vicon.com/space/Tracker40/14188787/Access+Vicon+Tracker+data+from+Simulink
             # the euler angle is XYZ, intrinsic, or ZYX, extrinsic
+            obj_name = self.vi.getItemName(i)
             (x,y,z,rx,ry,rz) = self.vi.getGlobalState(i)
 
             ts = self.get_clock().now().to_msg()
@@ -54,12 +85,22 @@ class Vicon(Node):
             odom.twist.twist.angular.x = twist[3]
             odom.twist.twist.angular.y = twist[4]
             odom.twist.twist.angular.z = twist[5]
-
             self.publisher_vec[obj_name].publish(odom)
+            #self.get_logger().info(f' {self.obj_name_to_topic_name[obj_name]}: {x,y,z}, euler: {degrees(rx),degrees(ry),degrees(rz)} ')
 
 
+def quad_fit_functional(n, dt):
+    t_history = np.arange(-n + 1, 1)
+    A = ndarray(np.vstack([t_history ** 2, t_history, np.ones(n)]).T)
+    A_op = np.linalg.inv(A.T @ A) @ A.T
+    def quad_fit(x_history):
+        x_history = ndarray(x_history).reshape((-1, n))
+        return x_history @ A_op[1] / dt
+    return quad_fit
+def ndarray(x):
+    return np.asarray(x, dtype=np.float64)
 
-class __Vicon:
+class _Vicon:
     # IP : IP address to listen on, if you only have a single network card, default should work
     # Port : Port number to listen on, default is vicon's default port
     # daemon : whether to spawn a daemon update thread
@@ -212,7 +253,7 @@ class __Vicon:
         if inquiry_id>=self.obj_count:
             print("error: invalid id : "+str(inquiry_id))
             return None
-        retval = np.hstack([self.global_xyz_dots[inquiry_id],self.global_rxyz_dots[inquiry_id]])
+        retval = np.concatenate([self.global_xyz_dots[inquiry_id],self.global_rxyz_dots[inquiry_id]]).flatten()
         return retval
 
     def viconUpateDaemon(self):
@@ -247,7 +288,7 @@ class __Vicon:
             itemID = data[5] # always 0, not very useful
             itemDataSize = unpack('h',data[6:8])
 
-            if (not self.velocity_estimator_ready.isSet()):
+            if (not self.velocity_estimator_ready.is_set()):
                 self.local_xyz_historys = [[[0,0,0] for j in range(self.vel_est_n_step)] for i in range(self.obj_count)]
                 self.global_xyz_historys = [[(0,0,0) for j in range(self.vel_est_n_step)] for i in range(self.obj_count)]
                 self.global_rxyz_historys = [[(0,0,0) for j in range(self.vel_est_n_step)] for i in range(self.obj_count)]
@@ -328,7 +369,7 @@ class __Vicon:
             self.obj_names = obj_names
             self.global_state_list = global_state_list
             self.local_state_list = local_state_list
-            if (self.recording.isSet()):
+            if (self.recording.is_set()):
                 self.recording_data.append(local_state_list)
             self.state_lock.release()
             # call the callback function 
@@ -402,35 +443,13 @@ class __Vicon:
         newFile.close()
         return data
 
+def main(args=None):
+    rclpy.init(args=args)
+    node = Vicon()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
 if __name__ == '__main__':
-    vi = Vicon(daemon=True)
-    vi.getViconUpdate()
-    sleep(0.1)
-
-    for i in range(vi.obj_count):
-        print("ID: "+str(i)+", Name: "+vi.getItemName(i))
-
-    name = "nick_cf_new"
-    item_id = vi.getItemID(name)
-    print(name +str(item_id))
-    sleep(1)
-    '''
-    vi.startRecording("record.p")
-    input("press enter to stop")
-    vi.stopRecording()
-    '''
-
-    # debug speed estimation
-    while True:
-    #for i in range(10):
-        (x,y,z,rx,ry,rz) = vi.getState(item_id)
-        print("%7.3f, %7.3f, %7.3f, %7.3f, %7.3f, %7.3f"%(x,y,z,degrees(rx),degrees(ry),degrees(rz)))
-        sleep(0.02)
-
-    vi.stopUpdateDaemon()
-
-    # test freq
-    if False:
-        for i in range(3):
-            print("Freq = "+str(vi.testFreq())+"Hz")
-
+    main()

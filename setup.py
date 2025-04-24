@@ -25,7 +25,8 @@ setup(
     entry_points={
         'console_scripts': [
             'local_planner = dcsl_f1tenth.local_planner:main',
-            'pure_pursuit_controller = dcsl_f1tenth.pure_pursuit_controller:main'
+            'pure_pursuit_controller = dcsl_f1tenth.pure_pursuit_controller:main',
+            'vicon = dcsl_f1tenth.vicon:main'
         ],
     },
 )
