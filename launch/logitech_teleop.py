@@ -34,7 +34,7 @@ def generate_launch_description():
     joy_teleop_config = os.path.join(
         get_package_share_directory('dcsl_f1tenth'),
         'config',
-        'joy_teleop.yaml'
+        'logitech_teleop.yaml'
     )
     joy_la = DeclareLaunchArgument(
         'joy_config',

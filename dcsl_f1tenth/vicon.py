@@ -28,7 +28,6 @@ class Vicon(Node):
         self.vi.getViconUpdate()
         sleep(0.1)
         self.setup()
-        self.publisher = self.create_publisher(Odometry, '/my_topic', 10)
         self.vi.updateCallback = self.publish
         self.last_update = time()
 
@@ -56,7 +55,7 @@ class Vicon(Node):
 
 
     def publish(self):
-        print( 1.0/ (time() - self.last_update))
+        #print( 1.0/ (time() - self.last_update))
         self.last_update = time()
         for i in range(self.vi.obj_count):
             # according to https://help.vicon.com/space/Tracker40/14188787/Access+Vicon+Tracker+data+from+Simulink
