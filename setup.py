@@ -26,7 +26,9 @@ setup(
         'console_scripts': [
             'local_planner = dcsl_f1tenth.local_planner:main',
             'pure_pursuit_controller = dcsl_f1tenth.pure_pursuit_controller:main',
-            'vicon = dcsl_f1tenth.vicon:main'
+            'stanley_controller = dcsl_f1tenth.stanley_controller:main',
+            'vicon = dcsl_f1tenth.vicon:main',
+            'odometry_validation = dcsl_f1tenth.odometry_validation:main'
         ],
     },
 )
