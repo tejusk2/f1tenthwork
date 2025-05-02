@@ -24,13 +24,12 @@ from math import cos,sin
 from scipy.interpolate import splprep, splev,CubicSpline,interp1d
 from builtin_interfaces.msg import Time
 
-from VipPathOptimization.MapTrack import MapTrack
-
-
 class PurePursuitController(Node):
     ''' actuate throttle/steering to follow published trajectory'''
     def __init__(self):
-        super().__init__('local_planner')
+        super().__init__('pure_pursuit_controller')
+        # TODO put this in ros_param
+        self.map_frame = 'sim_map'
 
         # TF buffer and listener
         self.tf_buffer = Buffer()
@@ -63,7 +62,7 @@ class PurePursuitController(Node):
             # Lookup transform from map to base_link
             now = rclpy.time.Time()
             trans: TransformStamped = self.tf_buffer.lookup_transform(
-                'map', 'ego_racecar/base_link', now)
+                self.map_frame, 'ego_racecar/base_link', now)
             x = trans.transform.translation.x
             y = trans.transform.translation.y
 
@@ -91,8 +90,8 @@ class PurePursuitController(Node):
 
 
             # NOTE very heuristic
-            target_speed = np.min( [ traj[min_idx,3] * 0.3, 3.0])
-            lookahead_dist = np.max( [1.0, speed] )
+            target_speed = np.min( [ traj[min_idx,3] * 0.3, 2.0])
+            lookahead_dist = np.max( [1.0, speed*2] )
             max_idx = min_idx
             while (dist[max_idx] < lookahead_dist):
                 max_idx += 1
@@ -107,7 +106,7 @@ class PurePursuitController(Node):
 
             visual_msg = PointStamped()
             visual_msg.header
-            visual_msg.header.frame_id = 'map'
+            visual_msg.header.frame_id = self.map_frame
             visual_msg.header.stamp = self.get_clock().now().to_msg()
             visual_msg.point.x = traj[max_idx,0]
             visual_msg.point.y = traj[max_idx,1]
@@ -126,19 +125,6 @@ class PurePursuitController(Node):
 
         except (LookupException, ConnectivityException, ExtrapolationException) as e:
             self.get_logger().warn(f'Failed to get transform: {e}')
-
-    def plan(self, x, y, heading, speed):
-        """
-        Given current vehicle state, provide planning trajectory
-        Should return a list of (x, y, heading, speed) tuples representing the trajectory.
-        The trajectory does not have to start at vehicle current location
-        """
-        #xx = x + np.cos(heading) * speed * np.linspace(0,1)
-        #yy = y + np.sin(heading) * speed * np.linspace(0,1)
-        xx = self.track.r[:,0]
-        yy = self.track.r[:,1]
-        traj = np.vstack([xx,yy,heading*np.ones_like(xx), speed*np.ones_like(yy)]).T
-        return traj
 
 
 def main(args=None):
