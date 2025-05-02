@@ -28,7 +28,9 @@ class LocalPlanner(Node):
     def __init__(self):
         super().__init__('local_planner')
 
-        self.create_subscription(OccupancyGrid, '/map', self.map_callback, 1)
+        # TODO put these as ros Parameters
+        self.map_frame = 'sim_map'
+        self.create_subscription(OccupancyGrid, '/sim_map', self.map_callback, 1)
         self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
 
         # TF buffer and listener
@@ -55,13 +57,13 @@ class LocalPlanner(Node):
 
     def update_traj(self):
         if (self.odom is None):
-            self.get_logger().info('map or odom not ready')
+            self.get_logger().info('odom not ready')
             return
         try:
             # Lookup transform from map to base_link
-            now = rclpy.time.Time()
+            now = self.get_clock().now()
             trans: TransformStamped = self.tf_buffer.lookup_transform(
-                'map', 'ego_racecar/base_link', now)
+                self.map_frame, 'ego_racecar/base_link', rclpy.time.Time() )
 
             # Extract position and orientation
             x = trans.transform.translation.x
@@ -78,7 +80,7 @@ class LocalPlanner(Node):
 
             # Convert to autoware_auto_planning_msgs/Trajectory
             traj_msg = Trajectory()
-            traj_msg.header.frame_id = 'map'
+            traj_msg.header.frame_id = self.map_frame
             traj_msg.header.stamp = self.get_clock().now().to_msg()
             for px, py, heading, speed in traj_points:
                 point = TrajectoryPoint()
@@ -95,7 +97,7 @@ class LocalPlanner(Node):
 
             # Convert to nav_msgs/Path
             path_msg = Path()
-            path_msg.header.frame_id = "map"
+            path_msg.header.frame_id = self.map_frame
             path_msg.header.stamp = self.get_clock().now().to_msg()
             for px, py, heading, speed in traj_points:
                 pose = PoseStamped()
@@ -117,7 +119,8 @@ class LocalPlanner(Node):
         The trajectory does not have to start at vehicle current location
         """
         dist = np.abs(self.track.r[:,0] - x) + np.abs(self.track.r[:,1] - y)
-        min_idx = np.argmin(dist)
+        N = self.track.r.shape[0]
+        min_idx = (np.argmin(dist) + N - 25) % N
         if (min_idx + 500 > self.track.r.shape[0]):
             remain = 500 - (self.track.r.shape[0] - min_idx) + 1
             xx = np.hstack([ self.track.r[min_idx:-1,0], self.track.r[:remain,0] ])
