@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 
 import rclpy
 from rclpy.node import Node
-from time import time
+from time import time,sleep
 
 from geometry_msgs.msg import PoseStamped, TransformStamped, PointStamped
 from ackermann_msgs.msg import AckermannDriveStamped
@@ -25,8 +25,7 @@ from scipy.optimize import minimize
 
 
 import tf_transformations
-import math
-from math import cos,sin,atan2,degrees,radians
+from math import cos,sin,atan2,degrees,radians,atan
 from scipy.interpolate import splprep, splev,CubicSpline,interp1d
 from builtin_interfaces.msg import Time
 
@@ -35,6 +34,10 @@ class StanleyController(Node):
         super().__init__('stanley_controller')
         # TODO put this in ros_param
         self.map_frame = 'sim_map'
+
+        self.last_error_ts = time()
+        self.last_lateral_error = 0
+        self.last_heading_error = 0
 
         # TF buffer and listener
         self.tf_buffer = Buffer()
@@ -53,16 +56,6 @@ class StanleyController(Node):
         self.planner_traj = None
         self.odom = None
 
-        # steering -> lateral offset P controller, dynamic proportional gain on speed
-        # maps speed -> P coefficient
-        # interpolate between two heuristic setpoints
-        # p: (v, st) -> at speed [v], 1cm of offset should induce [st] deg of steering correction
-        p1 = (1.0, 0.3)
-        p2 = (4.0, 0.3)
-        self.Pfun_slope = (p2[1]-p1[1])/(p2[0]-p1[0])
-        self.Pfun_offset = p1[1] - p1[0]*self.Pfun_slope
-        self.Pfun = lambda v: (self.Pfun_slope*v+self.Pfun_offset)/180*np.pi/0.01
-
     def traj_callback(self, msg: Trajectory):
         self.planner_traj = msg
     def odom_callback(self, msg: Odometry):
@@ -74,18 +67,18 @@ class StanleyController(Node):
             return
         try:
             t0 = time()
-            # Lookup transform from global frame to base_link
-            now = rclpy.time.Time()
+            # Lookup latest transform from global frame to base_link
             trans: TransformStamped = self.tf_buffer.lookup_transform(
-                self.map_frame, 'ego_racecar/base_link', now)
+                self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
             x = trans.transform.translation.x
             y = trans.transform.translation.y
             q = trans.transform.rotation
             _, _, heading = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
             # pose: x: forward, y:left, z:up
-            speed = self.odom.twist.twist.linear.x
+            # longitudinal speed
+            vx = self.odom.twist.twist.linear.x
             # add in a slight lookahead distance
-            lookahead = 0.5
+            lookahead = 0.2
             x_lookahead = x + cos(heading) * lookahead
             y_lookahead = y + sin(heading) * lookahead
             coord = np.array((x_lookahead, y_lookahead))
@@ -103,7 +96,7 @@ class StanleyController(Node):
                 speed = point.longitudinal_velocity_mps
                 return (x,y,yaw,speed)
 
-            # NOTE only use first 50 points
+            # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
             traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
             # find local info about track
             r = np.vstack([traj[:,0], traj[:,1]])
@@ -114,15 +107,47 @@ class StanleyController(Node):
             res = minimize(d_fun, x0 = 0.0, tol = 1e-8)
             # closest point on ref path
             path_point = np.array(splev(res.x, raceline_u)).flatten()
-            path_tangent = np.array(splev(res.x, raceline_u, der = 1)).flatten()
+
+            r = np.array(splev(res.x,   raceline_u, der=0))
+            dr = np.array(splev(res.x,  raceline_u, der=1))
+            ddr = np.array(splev(res.x, raceline_u, der=2))
+            _norm = lambda x:np.linalg.norm(x)
+            dr_norm = _norm(dr)
+            # 1/R
+            curvature = 1.0/(dr_norm**3/(dr_norm**2*_norm(ddr)**2 - np.sum(dr*ddr,axis=0)**2)**0.5)
+
+            path_tangent = dr.flatten()
             path_orientation = atan2(path_tangent[1], path_tangent[0])
             path_to_car = (x_lookahead - path_point[0], y_lookahead - path_point[1])
-            offset = np.cross(path_tangent/np.linalg.norm(path_tangent), path_to_car).item()
-            target_speed = np.min([2.0, traj[int(res.x),3] ])
+            # positive error require negative steering (right) for correction
+            lateral_error = np.cross(path_tangent/dr_norm, path_to_car).item()
+            heading_error = (heading - path_orientation + np.pi) %(2*np.pi) - np.pi
 
-            steering = (path_orientation - heading) - ( np.clip( offset * self.Pfun(abs(speed)) , -radians(10), radians(10)))
+            error_ts = time()
+            d_lateral_error_dt = (lateral_error - self.last_lateral_error) / (error_ts - self.last_error_ts)
+            d_heading_error_dt = (heading_error - self.last_heading_error) / (error_ts - self.last_error_ts)
+
+            self.last_error_ts = time()
+            self.last_lateral_error = lateral_error
+            self.last_heading_error = heading_error
+
+            target_yaw_rate = vx * curvature
+
+            # apply gains found with pole placement in scripts/dynamics.py
+            steering_feedback = 0.12 * lateral_error + 0.14 * d_lateral_error_dt + (0.072*vx+0.125) * heading_error + (0.0287*vx+0.0466) * d_heading_error_dt
+            # use kinematic model for feed forward steering
+            wheelbase = 0.32
+            steering_feedforward = atan(wheelbase*curvature)
+
+
+            # "traditional" control
+            #steering = (path_orientation - heading) - ( np.clip( lateral_error * self.Pfun(abs(speed)) , -radians(10), radians(10)))
+            steering = steering_feedforward - steering_feedback
             steering = (steering+np.pi)%(2*np.pi) -np.pi
             #pdb.set_trace()
+
+            # TODO dynamically do 3 pass alg
+            target_speed = np.min([1.0, traj[int(res.x),3] ])
 
             # publish command
             ackermann_msg = AckermannDriveStamped()
@@ -131,8 +156,6 @@ class StanleyController(Node):
             ackermann_msg.drive.steering_angle = steering
             ackermann_msg.drive.speed = target_speed
             self.drive_pub.publish(ackermann_msg)
-            correction = np.clip( offset * self.Pfun(abs(speed)) , -radians(10), radians(10))
-            print(f'offset = {offset:.3f}, correction: {degrees(correction):.2f}')
 
             # publish debug visualization
             visual_msg = PointStamped()
@@ -142,9 +165,22 @@ class StanleyController(Node):
             visual_msg.point.y = path_point[1]
             visual_msg.point.z = 0.0
             self.visual_control_pub.publish(visual_msg)
-            print(f' freq = {1/(time()-t0):.0f}')
+            print(f'steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f}')
         except (LookupException, ConnectivityException, ExtrapolationException) as e:
             self.get_logger().warn(f'Failed to get transform: {e}')
+
+    def stop(self):
+        # publish zero speed command
+        ackermann_msg = AckermannDriveStamped()
+        ackermann_msg.header.frame_id = ''
+        ackermann_msg.header.stamp = self.get_clock().now().to_msg()
+        ackermann_msg.drive.steering_angle = 0.0
+        ackermann_msg.drive.speed = 0.0
+        self.drive_pub.publish(ackermann_msg)
+        self.get_logger().info('send stop command')
+        return
+
+
 
 def main(args=None):
     rclpy.init(args=args)
