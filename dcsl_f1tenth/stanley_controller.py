@@ -39,6 +39,15 @@ class StanleyController(Node):
         self.last_lateral_error = 0
         self.last_heading_error = 0
 
+        # load assets
+        with open(os.path.join(BASEDIR,'asset','stanley_gains.p'), 'rb') as f:
+            vv = np.linspace(1.0,6.0,60)
+            gains = pickle.load(f)
+            self.lateral_gain =  interp1d(vv, np.clip(gains[:,0],0,1e5))
+            self.dlateral_gain = interp1d(vv, np.clip(gains[:,1],0,1e5))
+            self.heading_gain =  interp1d(vv, np.clip(gains[:,2],0,1e5))
+            self.dheading_gain = interp1d(vv, np.clip(gains[:,3],0,1e5))
+
         # TF buffer and listener
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -78,7 +87,7 @@ class StanleyController(Node):
             # longitudinal speed
             vx = self.odom.twist.twist.linear.x
             # add in a slight lookahead distance
-            lookahead = 0.2
+            lookahead = 0.4
             x_lookahead = x + cos(heading) * lookahead
             y_lookahead = y + sin(heading) * lookahead
             coord = np.array((x_lookahead, y_lookahead))
@@ -134,10 +143,14 @@ class StanleyController(Node):
             target_yaw_rate = vx * curvature
 
             # apply gains found with pole placement in scripts/dynamics.py
-            steering_feedback = 0.12 * lateral_error + 0.14 * d_lateral_error_dt + (0.072*vx+0.125) * heading_error + (0.0287*vx+0.0466) * d_heading_error_dt
+            vx_gain = np.clip(vx,1.0,6.0)
+            #steering_feedback = self.lateral_gain(vx_gain) * lateral_error + self.dlateral_gain(vx_gain) * d_lateral_error_dt + self.heading_gain(vx_gain) * heading_error + self.dheading_gain(vx_gain) * d_heading_error_dt
+            steering_feedback = 0.00 * lateral_error + 0 * d_lateral_error_dt + 0.1 * heading_error + 0.1 * d_heading_error_dt
             # use kinematic model for feed forward steering
             wheelbase = 0.32
-            steering_feedforward = atan(wheelbase*curvature)
+            steering_feedforward = (path_orientation - heading)
+            #atan(wheelbase*curvature)
+            
 
 
             # "traditional" control
@@ -147,7 +160,9 @@ class StanleyController(Node):
             #pdb.set_trace()
 
             # TODO dynamically do 3 pass alg
-            target_speed = np.min([1.0, traj[int(res.x),3] ])
+            target_speed = np.min([3.0, traj[int(res.x),3] ])
+
+            print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f}')
 
             # publish command
             ackermann_msg = AckermannDriveStamped()
@@ -165,7 +180,7 @@ class StanleyController(Node):
             visual_msg.point.y = path_point[1]
             visual_msg.point.z = 0.0
             self.visual_control_pub.publish(visual_msg)
-            print(f'steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f}')
+
         except (LookupException, ConnectivityException, ExtrapolationException) as e:
             self.get_logger().warn(f'Failed to get transform: {e}')
 

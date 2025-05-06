@@ -1,4 +1,5 @@
 import numpy as np
+import pickle
 import matplotlib.pyplot as plt
 from scipy.signal import place_poles
 # study stability of Stanley controller
@@ -31,7 +32,7 @@ def ackermann_placement(A, B, poles):
 
 # E = [e_y, de_y+dt, e_phi, de_phi_dt]
 # dE_dt = A @ E + B @ steering + C @ dphi_dt_target
-vx_vec = np.linspace(1.0,6.0,100)
+vx_vec = np.linspace(1.0,6.0,60)
 #vx_vec = [1.0]
 K_vec = []
 for vx in vx_vec:
@@ -77,18 +78,22 @@ for vx in vx_vec:
     K_vec.append(K)
 
 K_vec = np.array(K_vec)[:,0,:]
-plt.plot(vx_vec, K_vec[:,0], label='0')
-plt.plot(vx_vec, K_vec[:,1], label='1')
-plt.plot(vx_vec, K_vec[:,2], label='2')
-plt.plot(vx_vec, K_vec[:,3], label='3')
+with open('stanley_gains.p','wb') as f:
+    pickle.dump(K_vec,f)
+plt.plot(vx_vec, K_vec[:,0], 'o',label='0')
+plt.plot(vx_vec, K_vec[:,1], 'o',label='1')
+plt.plot(vx_vec, K_vec[:,2], 'o',label='2')
+plt.plot(vx_vec, K_vec[:,3], 'o',label='3')
+
+p0 = np.polyfit(vx_vec, K_vec[:,0], deg=5)
+p1 = np.polyfit(vx_vec, K_vec[:,1], deg=5)
+p2 = np.polyfit(vx_vec, K_vec[:,2], deg=5)
+p3 = np.polyfit(vx_vec, K_vec[:,3], deg=5)
+
+vv = np.linspace(1,6)
+plt.plot(vv, np.polyval(p0, vv),'--')
+plt.plot(vv, np.polyval(p1, vv),'--')
+plt.plot(vv, np.polyval(p2, vv),'--')
+plt.plot(vv, np.polyval(p3, vv),'--')
 plt.legend()
 plt.show()
-
-p_vec
-p0 = np.polyfit(vx_vec, K_vec[:,0], deg=3)
-p1 = np.polyfit(vx_vec, K_vec[:,1], deg=3)
-p2 = np.polyfit(vx_vec, K_vec[:,2], deg=3)
-p3 = np.polyfit(vx_vec, K_vec[:,3], deg=3)
-
-print(K_gain)
-# 0.12, 0.14, 0.072*vx+0.125, 0.0287*vx+0.0466, lower bounded by 0
