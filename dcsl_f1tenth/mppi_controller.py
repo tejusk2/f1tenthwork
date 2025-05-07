@@ -7,6 +7,11 @@ global BASEDIR
 BASEDIR = os.path.abspath(os.path.join(os.path.dirname(__file__),'..'))
 import matplotlib.pyplot as plt
 
+import jax
+import jax.numpy as jnp
+from jax import jit,vmap
+from functools import partial
+
 import rclpy
 from rclpy.node import Node
 from time import time,sleep
@@ -27,6 +32,26 @@ import tf_transformations
 from math import cos,sin,atan2,degrees,radians,atan
 from scipy.interpolate import splprep, splev,CubicSpline,interp1d
 from builtin_interfaces.msg import Time
+from TimeUtil import TimeUtil
+
+tu = TimeUtil(True)
+
+# parameters
+params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
+m = params['m'] # mass of vehicle
+C_Sf = params['C_Sf']
+C_Sr = params['C_Sr']
+lf = params['lf']
+lr = params['lr']
+Iz = params['I']
+g = 9.81
+mu = params['mu']
+h = params['h']
+
+dt =  0.05
+T =  20
+m =  2
+n =  7
 
 class MppiController(Node):
     def __init__(self):
@@ -53,6 +78,7 @@ class MppiController(Node):
         self.timer = self.create_timer(1/50, self.update_control)  # 50 Hz
         self.planner_traj = None
         self.odom = None
+        self.compile()
 
 
     def traj_callback(self, msg: Trajectory):
@@ -65,7 +91,9 @@ class MppiController(Node):
             self.get_logger().info('planner_traj and odom not ready')
             return
         try:
+            tu.s()
             t0 = time()
+            tu.s('prep')
             # Lookup latest transform from global frame to base_link
             trans: TransformStamped = self.tf_buffer.lookup_transform(
                 self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
@@ -102,25 +130,6 @@ class MppiController(Node):
             # find local info about track
             r = np.vstack([traj[:,0], traj[:,1]])
             uu = np.linspace(-24,25,50)
-            def get_interpolated_traj_point(traj, x, guess):
-                min_dist = 1e9
-                before = 0
-                after = 0
-                for i in range(max(0,guess-5), min(guess+5, len(traj)-1)):
-                    this_dist = (traj[i,0] - x[0])**2 + (traj[i,1] - x[1])**2 + (traj[i+1,0] - x[0])**2 + (traj[i+1,1] - x[1])**2
-                    if (this_dist < min_dist):
-                        before = i
-                        after = i+1
-                        min_dist = this_dist
-                #interpolate
-                # let before = A, after = B, x(car state) = P
-                # t = AB dot AP / |AB|^2
-                AB = (traj[i+1,0] - traj[i,0], traj[i+1,1] - traj[i,1])
-                AP = (x[0] - traj[i,0], x[1] - traj[i,1])
-                t = AB[0]*AP[0] + AB[1]*AP[1] / (AB[0]**2 + AB[1]**2)
-                retval = traj[i]*t + traj[i+1]*(1-t)
-
-                return retval ,before
 
             # parameters
             params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
@@ -151,56 +160,22 @@ class MppiController(Node):
             u_ref[:,1] = 1.0
 
             if (vx > 0.5):
-                x0 = np.array([x,y, self.last_steering, vx, heading, yaw_rate, atan(vy/vx)])
+                x0 = np.array([x,y, self.last_steering, vx, heading, yaw_rate, atan(vy/vx)],dtype=np.float32)
             else:
-                x0 = np.array([x,y, self.last_steering, vx, heading, 0, 0])
+                x0 = np.array([x,y, self.last_steering, vx, heading, 0.0, 0.0],dtype=np.float32)
+            tu.e('prep')
+
+            tu.s('mppi_rollout')
+            key = jax.random.PRNGKey(int(time()*1e9))
 
             initial_traj_index_guess = 25
-            for i in range(self.samples):
-                # random sample
-                u = u_ref + np.random.randn(T,2) * self.u_noise_scale
-                u_vec.append(u)
-                # rollout traj
-                state_traj = [x0]
-                for t in range(T):
-                    x = state_traj[-1]
-                    if (x[3] < 0.5):
-                        # kinematic bicycle
-                        f = np.array([x[3]*np.cos(x[4]),
-                             x[3]*np.sin(x[4]),
-                             u[t,0],
-                             u[t,1],
-                             x[3]/(lf+lr)*np.tan(x[2]),
-                             0,
-                             0])
-                    else:
-                        # dynamic bicycle
-                        f = np.array([x[3]*np.cos(x[6] + x[4]),
-                            x[3]*np.sin(x[6] + x[4]),
-                            u[t,0],
-                            u[t,1],
-                            x[5],
-                            -mu*m/(x[3]*Iz*(lr+lf))*(lf**2*C_Sf*(g*lr-u[t,1]*h) + lr**2*C_Sr*(g*lf + u[t,1]*h))*x[5] \
-                                +mu*m/(Iz*(lr+lf))*(lr*C_Sr*(g*lf + u[t,1]*h) - lf*C_Sf*(g*lr - u[t,1]*h))*x[6] \
-                                +mu*m/(Iz*(lr+lf))*lf*C_Sf*(g*lr - u[t,1]*h)*x[2],
-                            (mu/(x[3]**2*(lr+lf))*(C_Sr*(g*lf + u[t,1]*h)*lr - C_Sf*(g*lr - u[t,1]*h)*lf)-1)*x[5] \
-                                -mu/(x[3]*(lr+lf))*(C_Sr*(g*lf + u[t,1]*h) + C_Sf*(g*lr-u[t,1]*h))*x[6] \
-                                +mu/(x[3]*(lr+lf))*(C_Sf*(g*lr-u[t,1]*h))*x[2]])
-                    newx = x + f * dt
-                    state_traj.append(newx)
-                # find cost
-                guess = initial_traj_index_guess
-                cost = 0
-                for t in range(1,T+1):
-                    x = state_traj[t]
-                    traj_point, guess = get_interpolated_traj_point( traj, x, guess)
-                    # lateral error, heading error, progress
-                    # dx**2 + dy**2 + dvx**2 + wrap(d_yaw)**2
-                    cost += (traj_point[0] - x[0])**2 + (traj_point[1] - x[1])**2 + (traj_point[3] - x[3])**2 + (traj_point[2] - x[4])**2
-                    cost += 0.01*(u[t-1,0]**2 + u[t-1,1]**2)
-                cost -= guess - initial_traj_index_guess
-                cost_vec.append(cost)
+            # random sample
+            u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,2)) * self.u_noise_scale
 
+            cost_vec = vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready()
+            tu.e('mppi_rollout')
+
+            tu.s('post')
             # synthesize control
             cost_min = np.min(cost_vec)
             cost_mean = np.mean(cost_vec-cost_min)
@@ -211,10 +186,12 @@ class MppiController(Node):
 
             steering = self.last_steering + (time() - self.last_ts)*synthesized_control[0,0]
             target_speed = vx + (time() - self.last_ts)*synthesized_control[0,1]
-            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f}')
+            freq = 1/(time()-t0)
+            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f}')
 
             self.last_steering = steering
             self.last_ts = time()
+            tu.e('post')
             # publish command
             ackermann_msg = AckermannDriveStamped()
             ackermann_msg.header.frame_id = ''
@@ -226,50 +203,34 @@ class MppiController(Node):
             # publish debug visualization
             # simulate control
             # rollout traj
-            state_traj = [x0]
-            for t in range(T):
-                x = state_traj[-1]
-                if (x[3] < 0.5):
-                    # kinematic bicycle
-                    f = np.array([x[3]*np.cos(x[4]),
-                         x[3]*np.sin(x[4]),
-                         u[t,0],
-                         u[t,1],
-                         x[3]/(lf+lr)*np.tan(x[2]),
-                         0,
-                         0])
-                else:
-                    # dynamic bicycle
-                    f = np.array([x[3]*np.cos(x[6] + x[4]),
-                        x[3]*np.sin(x[6] + x[4]),
-                        u[t,0],
-                        u[t,1],
-                        x[5],
-                        -mu*m/(x[3]*Iz*(lr+lf))*(lf**2*C_Sf*(g*lr-u[t,1]*h) + lr**2*C_Sr*(g*lf + u[t,1]*h))*x[5] \
-                            +mu*m/(Iz*(lr+lf))*(lr*C_Sr*(g*lf + u[t,1]*h) - lf*C_Sf*(g*lr - u[t,1]*h))*x[6] \
-                            +mu*m/(Iz*(lr+lf))*lf*C_Sf*(g*lr - u[t,1]*h)*x[2],
-                        (mu/(x[3]**2*(lr+lf))*(C_Sr*(g*lf + u[t,1]*h)*lr - C_Sf*(g*lr - u[t,1]*h)*lf)-1)*x[5] \
-                            -mu/(x[3]*(lr+lf))*(C_Sr*(g*lf + u[t,1]*h) + C_Sf*(g*lr-u[t,1]*h))*x[6] \
-                            +mu/(x[3]*(lr+lf))*(C_Sf*(g*lr-u[t,1]*h))*x[2]])
-                newx = x + f * dt
-                state_traj.append(newx)
-
             # Convert to nav_msgs/Path
+            state_traj = rollout(x0, synthesized_control)
             path_msg = Path()
             path_msg.header.frame_id = self.map_frame
             path_msg.header.stamp = self.get_clock().now().to_msg()
             for state in state_traj:
                 pose = PoseStamped()
                 pose.header = path_msg.header
-                pose.pose.position.x = state[0]
-                pose.pose.position.y = state[1]
+                pose.pose.position.x = float(state[0])
+                pose.pose.position.y = float(state[1])
                 pose.pose.position.z = 0.0
                 pose.pose.orientation.w = 1.0  # Default orientation
                 path_msg.poses.append(pose)
             self.visual_pub.publish(path_msg)
+            tu.e()
 
         except (LookupException, ConnectivityException, ExtrapolationException) as e:
             self.get_logger().warn(f'Failed to get transform: {e}')
+
+    def compile(self):
+        self.get_logger().info('compiling jax')
+        t0 = time()
+        traj = jnp.zeros((100,4))
+        x0 = jnp.zeros(7)
+        u_vec = jnp.zeros((10,T,m))
+        cost_vec = vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready()
+        self.get_logger().info(f'done, took {time()-t0:.2f} seconds')
+        return
 
     def stop(self):
         # publish zero speed command
@@ -286,15 +247,91 @@ def wrap(x):
     return (x + np.pi) % (2*np.pi) - np.pi
 
 
+@jit
+def get_interpolated_traj_point(traj, x):
+    min_dist = 1e9
+    before = 0
+    after = 0
+    def find_dist(i):
+        return (traj[i,0] - x[0])**2 + (traj[i,1] - x[1])**2 + (traj[i+1,0] - x[0])**2 + (traj[i+1,1] - x[1])**2
+    idx_range = jnp.arange(0,traj.shape[0])
+    dist_vec = vmap(find_dist)(idx_range)
+    i = jnp.argmin(dist_vec)
+    #interpolate
+    # let before = A, after = B, x(car state) = P
+    # t = AB dot AP / |AB|^2
+    AB = (traj[i+1,0] - traj[i,0], traj[i+1,1] - traj[i,1])
+    AP = (x[0] - traj[i,0], x[1] - traj[i,1])
+    t = AB[0]*AP[0] + AB[1]*AP[1] / (AB[0]**2 + AB[1]**2)
+    retval = traj[i]*t + traj[i+1]*(1-t)
+    return retval ,i
+
+@jit
+def rollout_cost(traj, x0, u):
+    state_traj = rollout(x0,u)
+    return eval_cost(traj, state_traj, u)
+
+@jit
+def eval_cost(traj,state_traj, u):
+    cost = 0
+    for t in range(1,T+1):
+        x = state_traj[t]
+        traj_point, guess = get_interpolated_traj_point( traj, x)
+        # lateral error, heading error, progress
+        # dx**2 + dy**2 + dvx**2 + wrap(d_yaw)**2
+        cost += (traj_point[0] - x[0])**2 + (traj_point[1] - x[1])**2 + (traj_point[3] - x[3])**2 + (traj_point[2] - x[4])**2
+        cost += 0.01*(u[t-1,0]**2 + u[t-1,1]**2)
+    return cost
+
+@jit
+def rollout(x0, u):
+    # rollout traj
+    state_traj = jnp.zeros((T+1,n))
+    state_traj = state_traj.at[0].set(x0)
+    for t in range(T):
+        x = state_traj[t]
+        f = dynamics(x,u[t])
+        newx = x + f * dt
+        state_traj = state_traj.at[t+1].set(newx)
+    return state_traj
+
+@jit
+def dynamics(x,u):
+    # kinematic bicycle
+    f_kinematic = jnp.array([x[3]*jnp.cos(x[4]),
+         x[3]*jnp.sin(x[4]),
+         u[0],
+         u[1],
+         x[3]/(lf+lr)*jnp.tan(x[2]),
+         0,
+         0])
+    # dynamic bicycle
+    f_dynamic = jnp.array([x[3]*jnp.cos(x[6] + x[4]),
+        x[3]*jnp.sin(x[6] + x[4]),
+        u[0],
+        u[1],
+        x[5],
+        -mu*m/(x[3]*Iz*(lr+lf))*(lf**2*C_Sf*(g*lr-u[1]*h) + lr**2*C_Sr*(g*lf + u[1]*h))*x[5] \
+            +mu*m/(Iz*(lr+lf))*(lr*C_Sr*(g*lf + u[1]*h) - lf*C_Sf*(g*lr - u[1]*h))*x[6] \
+            +mu*m/(Iz*(lr+lf))*lf*C_Sf*(g*lr - u[1]*h)*x[2],
+        (mu/(x[3]**2*(lr+lf))*(C_Sr*(g*lf + u[1]*h)*lr - C_Sf*(g*lr - u[1]*h)*lf)-1)*x[5] \
+            -mu/(x[3]*(lr+lf))*(C_Sr*(g*lf + u[1]*h) + C_Sf*(g*lr-u[1]*h))*x[6] \
+            +mu/(x[3]*(lr+lf))*(C_Sf*(g*lr-u[1]*h))*x[2]])
+    return jnp.where(x[3]<0.5, f_kinematic, f_dynamic)
+
+
 
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = MppiController()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+        node.destroy_node()
+        rclpy.shutdown()
+    finally:
+        tu.summary()
 
 
 if __name__ == '__main__':
