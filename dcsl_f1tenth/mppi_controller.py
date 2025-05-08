@@ -7,6 +7,7 @@ global BASEDIR
 BASEDIR = os.path.abspath(os.path.join(os.path.dirname(__file__),'..'))
 import matplotlib.pyplot as plt
 
+os.environ["JAX_PLATFORM_NAME"] = "cpu"
 import jax
 import jax.numpy as jnp
 from jax import jit,vmap
@@ -29,7 +30,7 @@ from scipy.optimize import minimize
 
 
 import tf_transformations
-from math import cos,sin,atan2,degrees,radians,atan
+from math import cos,sin,atan2,degrees,radians,atan,isnan
 from scipy.interpolate import splprep, splev,CubicSpline,interp1d
 from builtin_interfaces.msg import Time
 from TimeUtil import TimeUtil
@@ -38,7 +39,7 @@ tu = TimeUtil(True)
 
 # parameters
 params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
-m = params['m'] # mass of vehicle
+mass = params['m'] # mass of vehicle
 C_Sf = params['C_Sf']
 C_Sr = params['C_Sr']
 lf = params['lf']
@@ -133,7 +134,7 @@ class MppiController(Node):
 
             # parameters
             params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
-            m = params['m'] # mass of vehicle
+            mass = params['m'] # mass of vehicle
             C_Sf = params['C_Sf']
             C_Sr = params['C_Sr']
             lf = params['lf']
@@ -148,17 +149,12 @@ class MppiController(Node):
             m = self.m = 2
             n = self.n = 7
             self.u_noise_scale = np.array([0.5,8])
-            self.samples = 100
+            self.samples = 1000
             self.temperature = 1.0 # larger it is, harder the softmax
             # state x: [x, y, steering, vx, heading, yaw_rate, slip_angle]
             #           0  1    2        3   4          5             6
             # control u: [ steering_rate, ax]
-            sample_vec = []
-            cost_vec = []
-            u_vec = []
             u_ref = np.zeros((T,m))
-            u_ref[:,1] = 1.0
-
             if (vx > 0.5):
                 x0 = np.array([x,y, self.last_steering, vx, heading, yaw_rate, atan(vy/vx)],dtype=np.float32)
             else:
@@ -170,9 +166,10 @@ class MppiController(Node):
 
             initial_traj_index_guess = 25
             # random sample
-            u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,2)) * self.u_noise_scale
+            u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,m)) * self.u_noise_scale
 
-            cost_vec = vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready()
+            cost_vec = np.array(vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready())
+            cost_vec[np.isnan(cost_vec)] = 1e9
             tu.e('mppi_rollout')
 
             tu.s('post')
@@ -184,8 +181,13 @@ class MppiController(Node):
             # check this
             synthesized_control = np.sum(weight_vec.reshape(-1,1,1) * np.array(u_vec),axis=0)
 
+            #pdb.set_trace()
             steering = self.last_steering + (time() - self.last_ts)*synthesized_control[0,0]
             target_speed = vx + (time() - self.last_ts)*synthesized_control[0,1]
+            if (isnan(steering) or isnan(target_speed)):
+                steering = 0.0
+                target_speed = 0.0
+
             freq = 1/(time()-t0)
             self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f}')
 
@@ -196,6 +198,7 @@ class MppiController(Node):
             ackermann_msg = AckermannDriveStamped()
             ackermann_msg.header.frame_id = ''
             ackermann_msg.header.stamp = self.get_clock().now().to_msg()
+
             ackermann_msg.drive.steering_angle = steering
             ackermann_msg.drive.speed = target_speed
             self.drive_pub.publish(ackermann_msg)
@@ -223,12 +226,18 @@ class MppiController(Node):
             self.get_logger().warn(f'Failed to get transform: {e}')
 
     def compile(self):
+        # jax jit compile the first time we run the functions
         self.get_logger().info('compiling jax')
         t0 = time()
         traj = jnp.zeros((100,4))
         x0 = jnp.zeros(7)
         u_vec = jnp.zeros((10,T,m))
         cost_vec = vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready()
+        state_traj = rollout(x0, u_vec[0])
+        get_interpolated_traj_point(traj, x0)
+        rollout_cost(traj, x0, u_vec[0])
+        eval_cost(traj,state_traj, u_vec[0])
+        dynamics(x0,u_vec[0,0])
         self.get_logger().info(f'done, took {time()-t0:.2f} seconds')
         return
 
@@ -273,27 +282,30 @@ def rollout_cost(traj, x0, u):
 
 @jit
 def eval_cost(traj,state_traj, u):
-    cost = 0
-    for t in range(1,T+1):
-        x = state_traj[t]
+    def step_cost(x,u_t):
         traj_point, guess = get_interpolated_traj_point( traj, x)
+        # state x: [x, y, steering, vx, heading, yaw_rate, slip_angle]
+        #           0  1    2        3   4          5             6
+        # control u: [ steering_rate, ax]
         # lateral error, heading error, progress
         # dx**2 + dy**2 + dvx**2 + wrap(d_yaw)**2
-        cost += (traj_point[0] - x[0])**2 + (traj_point[1] - x[1])**2 + (traj_point[3] - x[3])**2 + (traj_point[2] - x[4])**2
-        cost += 0.01*(u[t-1,0]**2 + u[t-1,1]**2)
-    return cost
+        #jax.debug.print('x {:.2f},y {:.2f},steering {:.2f}, vx {:.2f}, heading {:.2f}', x[0], x[1], x[2]/jnp.pi*180, x[3], x[4]/jnp.pi*180)
+        this_cost = (traj_point[0] - x[0])**2 + (traj_point[1] - x[1])**2 + 10*(traj_point[3] - x[3])**2 + (traj_point[2] - x[4])**2 \
+                + 0.001*(u_t[0]**2 + u_t[1]**2) +  ((jnp.abs(x[3]) + x[3])/2) * 10
+        return this_cost
+    xx = state_traj[1:]
+    uu = u
+    cost_vec = vmap(step_cost)(xx,uu)
+
+    return cost_vec.sum()
 
 @jit
 def rollout(x0, u):
-    # rollout traj
-    state_traj = jnp.zeros((T+1,n))
-    state_traj = state_traj.at[0].set(x0)
-    for t in range(T):
-        x = state_traj[t]
-        f = dynamics(x,u[t])
-        newx = x + f * dt
-        state_traj = state_traj.at[t+1].set(newx)
-    return state_traj
+    def scan_fun(_x, _u):
+        newx = _x + dynamics(_x,_u)*dt
+        return newx, newx
+    _, state_traj = jax.lax.scan(scan_fun, x0, u)
+    return jnp.vstack([x0[None,:],state_traj])
 
 @jit
 def dynamics(x,u):
@@ -311,9 +323,9 @@ def dynamics(x,u):
         u[0],
         u[1],
         x[5],
-        -mu*m/(x[3]*Iz*(lr+lf))*(lf**2*C_Sf*(g*lr-u[1]*h) + lr**2*C_Sr*(g*lf + u[1]*h))*x[5] \
-            +mu*m/(Iz*(lr+lf))*(lr*C_Sr*(g*lf + u[1]*h) - lf*C_Sf*(g*lr - u[1]*h))*x[6] \
-            +mu*m/(Iz*(lr+lf))*lf*C_Sf*(g*lr - u[1]*h)*x[2],
+        -mu*mass/(x[3]*Iz*(lr+lf))*(lf**2*C_Sf*(g*lr-u[1]*h) + lr**2*C_Sr*(g*lf + u[1]*h))*x[5] \
+            +mu*mass/(Iz*(lr+lf))*(lr*C_Sr*(g*lf + u[1]*h) - lf*C_Sf*(g*lr - u[1]*h))*x[6] \
+            +mu*mass/(Iz*(lr+lf))*lf*C_Sf*(g*lr - u[1]*h)*x[2],
         (mu/(x[3]**2*(lr+lf))*(C_Sr*(g*lf + u[1]*h)*lr - C_Sf*(g*lr - u[1]*h)*lf)-1)*x[5] \
             -mu/(x[3]*(lr+lf))*(C_Sr*(g*lf + u[1]*h) + C_Sf*(g*lr-u[1]*h))*x[6] \
             +mu/(x[3]*(lr+lf))*(C_Sf*(g*lr-u[1]*h))*x[2]])
