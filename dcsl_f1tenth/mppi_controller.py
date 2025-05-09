@@ -56,6 +56,8 @@ T =  30
 m =  2
 n =  7
 
+DEBUG = True
+
 class MppiController(Node):
     def __init__(self):
         super().__init__('mppi_controller')
@@ -82,6 +84,10 @@ class MppiController(Node):
         self.planner_traj = None
         self.odom = None
         #self.compile()
+        if (DEBUG):
+            self.fig, self.ax = plt.subplots()
+            self.fig_lines = None
+            self.ax.set_aspect('equal', adjustable='datalim')
 
 
     def traj_callback(self, msg: Trajectory):
@@ -120,16 +126,15 @@ class MppiController(Node):
             def decode(point):
                 x = point.pose.position.x
                 y = point.pose.position.y
-                qx = point.pose.orientation.x
-                qy = point.pose.orientation.y
-                qz = point.pose.orientation.z
-                qw = point.pose.orientation.w
+                q = point.pose.orientation
                 _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
                 speed = point.longitudinal_velocity_mps
                 return (x,y,yaw,speed)
 
             # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
             traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
+            # FIXME
+            traj[:,3] = 1.0
             # find local info about track
             r = np.vstack([traj[:,0], traj[:,1]])
             uu = np.linspace(-24,25,50)
@@ -150,17 +155,18 @@ class MppiController(Node):
             T = self.horizon = 30
             m = self.m = 2
             n = self.n = 7
-            self.u_noise_scale = np.array([radians(24)*20,40])
+            self.u_noise_scale = np.array([radians(24), 5])
             self.samples = 1000
             self.temperature = 0.01 # smaller it is, harder the softmax
             # state x: [x, y, steering, vx, heading, yaw_rate, slip_angle]
             #           0  1    2        3   4          5             6
             # control u: [ steering_rate, ax]
             u_ref = np.zeros((T,m))
+            u_ref[:,1] = 1.0 #FIXME
             if (vx > 0.5):
                 x0 = np.array([x,y, self.last_steering, vx, heading, yaw_rate, atan(vy/vx)],dtype=np.float32)
             else:
-                x0 = np.array([x,y, self.last_steering, vx, heading, 0.0, 0.0],dtype=np.float32)
+                x0 = np.array([x,y, self.last_steering, 0.5, heading, 0.0, 0.0],dtype=np.float32)
             tu.e('prep')
 
             tu.s('mppi_rollout')
@@ -168,28 +174,13 @@ class MppiController(Node):
 
             initial_traj_index_guess = 25
             # random sample
-            u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,m)) * self.u_noise_scale
-            # FIXME debug
-            u_vec = np.zeros((3,T,m))
-            u_vec[0,:,0] = 0.0
-            u_vec[0,:,1] = 1
-            u_vec[1,:,0] = radians(5)
-            u_vec[1,:,1] = 1
-            u_vec[2,:,0] = -radians(5)
-            u_vec[2,:,1] = 1
-            u_vec = jnp.asarray(u_vec.reshape((-1,T,m)))
+            #u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,m)) * self.u_noise_scale
+            u_vec = u_ref + jax.random.uniform(key,shape=(self.samples,T,m), minval=-1.0, maxval=1.0) * self.u_noise_scale
 
             cost_vec = np.array(vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready())
             cost_vec[np.isnan(cost_vec)] = 1e9
             tu.e('mppi_rollout')
 
-            '''
-            # FIXME
-            state_traj_vec = np.array(vmap(lambda u:rollout(x0,u))(u_vec).block_until_ready())
-            '''
-            print(f'left: {cost_vec[1]}')
-            print(f'center: {cost_vec[0]}')
-            print(f'right: {cost_vec[2]}')
 
             tu.s('post')
             # synthesize control
@@ -210,6 +201,7 @@ class MppiController(Node):
             self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f}')
 
             self.last_steering = steering
+
             tu.e('post')
             # publish command
             ackermann_msg = AckermannDriveStamped()
@@ -225,6 +217,31 @@ class MppiController(Node):
             # rollout traj
             # Convert to nav_msgs/Path
             state_traj = rollout(x0, synthesized_control)
+
+            # visualize local path, the sampled trajectories, and the selected optimal
+            if (DEBUG):
+                traj_vec = np.array(vmap(lambda u: rollout(x0, u))(u_vec).block_until_ready())
+                traj_point = np.array(get_interpolated_traj_point(traj, x0)[0])
+
+                if (self.fig_lines is None):
+                    self.fig_lines = []
+                    for i in range(len(traj_vec)):
+                        self.fig_lines.append(self.ax.plot(traj_vec[i,:,0], traj_vec[i,:,1],'r-')[0])
+                    self.fig_ref = self.ax.plot(traj[:,0], traj[:,1],'bo')[0]
+                    self.fig_optimal = self.ax.plot(state_traj[:,0], state_traj[:,1],'k*')[0]
+                    self.fig_ref_tan = self.ax.plot([traj_point[0], traj_point[0] + cos(traj_point[2])*0.5], [traj_point[1], traj_point[1] + sin(traj_point[2])*0.5])[0]
+                else:
+                    for i in range(len(traj_vec)):
+                        self.fig_lines[i].set_data(traj_vec[i,:,0], traj_vec[i,:,1])
+                    self.fig_ref.set_data(traj[:,0], traj[:,1])
+                    self.fig_optimal.set_data(state_traj[:,0], state_traj[:,1])
+                    self.fig_ref_tan.set_data([traj_point[0], traj_point[0] + cos(traj_point[2])*0.5], [traj_point[1], traj_point[1] + sin(traj_point[2])*0.5])
+
+                self.ax.relim()
+                self.ax.autoscale_view()
+                plt.draw()
+                plt.pause(0.001)
+
             path_msg = Path()
             path_msg.header.frame_id = self.map_frame
             path_msg.header.stamp = self.get_clock().now().to_msg()
@@ -309,8 +326,9 @@ def eval_cost(traj,state_traj, u):
         #jax.debug.print('x {},y {},steering {}, vx {}, heading {}', x[0], x[1], x[2]/jnp.pi*180, x[3], x[4]/jnp.pi*180, ordered=True)
         #this_cost = (traj_point[0] - x[0])**2 + (traj_point[1] - x[1])**2 + 10*(traj_point[3] - x[3])**2 + (traj_point[2] - x[4])**2 \
                 #        + 0.001*(u_t[0]**2 + u_t[1]**2) +  ((jnp.abs(x[3]) + x[3])/2) * 10
-        dist = jnp.sqrt(jnp.abs(traj_point[0] - x[0])**2 +jnp.abs(traj_point[1] - x[1]))
-        this_cost =  dist  + 0.1*(traj_point[3] - x[3])**2 + 10*(jnp.abs(x[3])-x[3])
+        yaw_err = (x[4] - traj_point[2] + jnp.pi) % (2*jnp.pi) - jnp.pi
+        dist_err = jnp.sqrt(jnp.abs(traj_point[0] - x[0])**2 +jnp.abs(traj_point[1] - x[1]))
+        this_cost =  0*dist_err**2 + 10*jnp.abs(yaw_err)**2 + 0*(traj_point[3] - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
         return this_cost
     xx = state_traj[1:]
     uu = u
