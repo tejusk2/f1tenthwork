@@ -56,7 +56,7 @@ T =  30
 m =  2
 n =  7
 
-DEBUG = True
+DEBUG = False
 
 class MppiController(Node):
     def __init__(self):
@@ -95,74 +95,82 @@ class MppiController(Node):
     def odom_callback(self, msg: Odometry):
         self.odom = msg
 
+    def get_current_states(self):
+        # Lookup latest transform from global frame to base_link
+        trans: TransformStamped = self.tf_buffer.lookup_transform(
+            self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
+        x = trans.transform.translation.x
+        y = trans.transform.translation.y
+        q = trans.transform.rotation
+        _, _, heading = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+        # pose: x: forward, y:left, z:up
+        # longitudinal speed
+        vx = self.odom.twist.twist.linear.x
+        vy = self.odom.twist.twist.linear.y
+        yaw_rate = self.odom.twist.twist.angular.z
+        return x,y,vx,vy,yaw_rate
+    def get_ref_traj(self):
+        # decode planner local path
+        # find point closest to vehicle
+        def decode(point):
+            x = point.pose.position.x
+            y = point.pose.position.y
+            q = point.pose.orientation
+            _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+            speed = point.longitudinal_velocity_mps
+            return (x,y,yaw,speed)
+
+        # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
+        traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
+        # FIXME
+        traj[:,3] = 1.0
+        return traj
+
     def update_control(self):
         if (self.planner_traj is None or self.odom is None):
             self.get_logger().info('planner_traj and odom not ready')
             return
+
+        # parameters
+        params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
+        mass = params['m'] # mass of vehicle
+        C_Sf = params['C_Sf']
+        C_Sr = params['C_Sr']
+        lf = params['lf']
+        lr = params['lr']
+        Iz = params['I']
+        g = 9.81
+        mu = params['mu']
+        h = params['h']
+
+        dt = self.dt = 0.05
+        T = self.horizon = 30
+        m = self.m = 2
+        n = self.n = 7
+        self.u_noise_scale = np.array([radians(24), 5])
+        self.samples = 1000
+        self.temperature = 0.01 # smaller it is, harder the softmax
+
         try:
             tu.s()
             t0 = time()
             tu.s('prep')
-            # Lookup latest transform from global frame to base_link
-            trans: TransformStamped = self.tf_buffer.lookup_transform(
-                self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
-            x = trans.transform.translation.x
-            y = trans.transform.translation.y
-            q = trans.transform.rotation
-            _, _, heading = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-            # pose: x: forward, y:left, z:up
-            # longitudinal speed
-            vx = self.odom.twist.twist.linear.x
-            vy = self.odom.twist.twist.linear.y
-            yaw_rate = self.odom.twist.twist.angular.z
+            x,y,vx,vy,yaw_rate = self.get_current_states()
+
             # add in a slight lookahead distance
             lookahead = 0.2
             x_lookahead = x + cos(heading) * lookahead
             y_lookahead = y + sin(heading) * lookahead
             coord = np.array((x_lookahead, y_lookahead))
 
-            # decode planner local path
-            # find point closest to vehicle
-            def decode(point):
-                x = point.pose.position.x
-                y = point.pose.position.y
-                q = point.pose.orientation
-                _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-                speed = point.longitudinal_velocity_mps
-                return (x,y,yaw,speed)
-
-            # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
-            traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
-            # FIXME
-            traj[:,3] = 1.0
-            # find local info about track
+            traj = self.get_ref_traj()
             r = np.vstack([traj[:,0], traj[:,1]])
             uu = np.linspace(-24,25,50)
 
-            # parameters
-            params = {'mu': 1.0489, 'C_Sf': 4.718, 'C_Sr': 5.4562, 'lf': 0.15875, 'lr': 0.17145, 'h': 0.074, 'm': 3.74, 'I': 0.04712, 's_min': -0.4189, 's_max': 0.4189, 'sv_min': -3.2, 'sv_max': 3.2, 'v_switch': 7.319, 'a_max': 9.51, 'v_min':-5.0, 'v_max': 20.0, 'width': 0.31, 'length': 0.58}
-            mass = params['m'] # mass of vehicle
-            C_Sf = params['C_Sf']
-            C_Sr = params['C_Sr']
-            lf = params['lf']
-            lr = params['lr']
-            Iz = params['I']
-            g = 9.81
-            mu = params['mu']
-            h = params['h']
-
-            dt = self.dt = 0.05
-            T = self.horizon = 30
-            m = self.m = 2
-            n = self.n = 7
-            self.u_noise_scale = np.array([radians(24), 5])
-            self.samples = 1000
-            self.temperature = 0.01 # smaller it is, harder the softmax
             # state x: [x, y, steering, vx, heading, yaw_rate, slip_angle]
             #           0  1    2        3   4          5             6
             # control u: [ steering_rate, ax]
             u_ref = np.zeros((T,m))
-            u_ref[:,1] = 1.0 #FIXME
             if (vx > 0.5):
                 x0 = np.array([x,y, self.last_steering, vx, heading, yaw_rate, atan(vy/vx)],dtype=np.float32)
             else:
@@ -170,17 +178,16 @@ class MppiController(Node):
             tu.e('prep')
 
             tu.s('mppi_rollout')
-            key = jax.random.PRNGKey(int(time()*1e9))
 
-            initial_traj_index_guess = 25
             # random sample
+            #key = jax.random.PRNGKey(int(time()*1e9))
             #u_vec = u_ref + jax.random.normal(key,shape=(self.samples,T,m)) * self.u_noise_scale
-            u_vec = u_ref + jax.random.uniform(key,shape=(self.samples,T,m), minval=-1.0, maxval=1.0) * self.u_noise_scale
+            #u_vec = u_ref + jax.random.uniform(key,shape=(self.samples,T,m), minval=-1.0, maxval=1.0) * self.u_noise_scale
+            u_vec = self.sampleControl()
 
             cost_vec = np.array(vmap(lambda u:rollout_cost(traj,x0,u))(u_vec).block_until_ready())
             cost_vec[np.isnan(cost_vec)] = 1e9
             tu.e('mppi_rollout')
-
 
             tu.s('post')
             # synthesize control
@@ -209,7 +216,7 @@ class MppiController(Node):
             ackermann_msg.header.stamp = self.get_clock().now().to_msg()
 
             ackermann_msg.drive.steering_angle = steering
-            ackermann_msg.drive.speed = target_speed
+            ackermann_msg.drive.speed = 1.0
             self.drive_pub.publish(ackermann_msg)
 
             # publish debug visualization
@@ -218,8 +225,18 @@ class MppiController(Node):
             # Convert to nav_msgs/Path
             state_traj = rollout(x0, synthesized_control)
 
-            # visualize local path, the sampled trajectories, and the selected optimal
+            if (DEBUG and False):
+                # check sampled control saturation
+                traj_vec = np.array(vmap(lambda u: rollout(x0, u))(u_vec).block_until_ready())
+                #steering_vec = traj_vec[:,:,2]
+                vx_vec = traj_vec[:,:,3]
+                for i in range(len(vx_vec)):
+                    plt.plot(vx_vec[i])
+                plt.show()
+                pdb.set_trace()
+
             if (DEBUG):
+                # visualize local path, the sampled trajectories, and the selected optimal
                 traj_vec = np.array(vmap(lambda u: rollout(x0, u))(u_vec).block_until_ready())
                 traj_point = np.array(get_interpolated_traj_point(traj, x0)[0])
 
@@ -258,6 +275,45 @@ class MppiController(Node):
 
         except (LookupException, ConnectivityException, ExtrapolationException) as e:
             self.get_logger().warn(f'Failed to get transform: {e}')
+
+    def sampleControl(self, steering, vx):
+        ''' 
+        steering, vx: current values
+        sample control using motion primitives,the control satisfies three setpoints:
+            u(0) = u0 (given), u(ts) = us, u(T) = uT
+            sample ts = [1..T-1], us,ut = [-u_max, u_max]
+            fit a 2nd order polynomial, and obtain the dudt,which are the controls (steering rate and ax)
+        '''
+        # steering
+        T = self.horizon, dt=self.dt
+        u0 = steering
+        key = jax.random.PRNGKey(int(time()*1e9))
+        ts = jax.random.randint(key,shape=self.samples, minval=1, maxval=T-1)
+        us = jax.random.uniform(key,shape=1, minval=s_min, maxval=s_max)
+        uT = jax.random.uniform(key,shape=1, minval=s_min, maxval=s_max)
+        # find coefficients for u(t) = a t^2 + bt + u0
+        detA = ts**2*T-T**2*ts
+        a = 1.0/detA * (T * (us-u0) + ts * (uT-u0) )
+        b = 1.0/detA * (-T**2 * (us-u0) + ts**2 * (uT-u0) )
+        # sample u(t), t = [0..T]
+        tt = jnp.linspace(0,T,T+1)
+        steering_vec = a*tt**2 + b*t + u0
+        d_steering_dt = jnp.diff(steering_vec)/dt
+
+        # speed
+        u0 = vx, v_max = 5.0
+        ts = jax.random.randint(key,shape=self.samples, minval=1, maxval=T-1)
+        us = jax.random.uniform(key,shape=1, minval=0.0, maxval=v_max)
+        uT = jax.random.uniform(key,shape=1, minval=0.0, maxval=v_max)
+        # find coefficients for u(t) = a t^2 + bt + u0
+        detA = ts**2*T-T**2*ts
+        a = 1.0/detA * (T * (us-u0) + ts * (uT-u0) )
+        b = 1.0/detA * (-T**2 * (us-u0) + ts**2 * (uT-u0) )
+        # sample u(t), t = [0..T]
+        tt = jnp.linspace(0,T,T+1)
+        speed_vec = a*tt**2 + b*t + u0
+        d_speed_dt = jnp.diff(speed_vec)/dt
+        return jax.vstack([d_steering_dt, d_speed_dt]).T
 
     def compile(self):
         # jax jit compile the first time we run the functions
