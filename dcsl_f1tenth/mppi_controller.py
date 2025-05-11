@@ -63,7 +63,7 @@ class MppiController(Node):
         # TODO put this in ros_param
         self.map_frame = 'sim_map'
         self.last_steering = 0
-        self.control_freq = 50
+        self.control_freq = 20
         # TF buffer and listener
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -154,7 +154,7 @@ class MppiController(Node):
             x,y,heading,vx,vy,yaw_rate = self.get_current_states()
 
             # add in a slight lookahead distance
-            lookahead = 0.2
+            lookahead = 0.5
             x_lookahead = x + cos(heading) * lookahead
             y_lookahead = y + sin(heading) * lookahead
             coord = np.array((x_lookahead, y_lookahead))
@@ -189,11 +189,16 @@ class MppiController(Node):
 
             tu.s('post')
             # synthesize control
+            '''
             cost_min = np.min(cost_vec)
             cost_mean = np.mean(cost_vec-cost_min)
             weight_vec = np.exp(- (cost_vec - cost_min)/cost_mean / self.temperature)
             weight_vec /= np.sum(weight_vec)
             synthesized_control = np.sum(weight_vec.reshape(-1,1,1) * np.array(u_vec),axis=0)
+            '''
+            # FIXME
+            idx = np.argmin(cost_vec)
+            synthesized_control = np.array(u_vec)[idx]
 
             steering = self.last_steering + 1/self.control_freq*synthesized_control[0,0]
             steering = np.clip(steering, self.s_min, self.s_max)
@@ -206,7 +211,7 @@ class MppiController(Node):
 
             traj_point = np.array(get_interpolated_traj_point(traj, x0)[0])
 
-            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f} max_weight = {np.max(weight_vec):.2f}, v_err {traj_point[3]*0.2 - vx:.1f}')
+            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f} , v_err {traj_point[3]*0.7 - vx:.1f}')
 
             self.last_steering = steering
 
@@ -353,7 +358,7 @@ def eval_cost(traj,state_traj, u):
                 #        + 0.001*(u_t[0]**2 + u_t[1]**2) +  ((jnp.abs(x[3]) + x[3])/2) * 10
         yaw_err = (x[4] - traj_point[2] + jnp.pi) % (2*jnp.pi) - jnp.pi
         dist_err = jnp.sqrt(jnp.abs(traj_point[0] - x[0])**2 +jnp.abs(traj_point[1] - x[1]))
-        this_cost =  5*dist_err**2 + 8*jnp.abs(yaw_err)**2 + 0.3*(traj_point[3]*0.2 - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
+        this_cost =  5*dist_err**2 + 8*jnp.abs(yaw_err)**2 + 0.3*(traj_point[3]*0.7 - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
         return this_cost
     xx = state_traj[1:]
     uu = u
