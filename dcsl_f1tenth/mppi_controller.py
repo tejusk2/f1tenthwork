@@ -37,7 +37,7 @@ from TimeUtil import TimeUtil
 
 tu = TimeUtil(True)
 
-DEBUG = True
+DEBUG = False
 
 class MppiController(Node):
     # parameters
@@ -120,8 +120,6 @@ class MppiController(Node):
 
         # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
         traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
-        # FIXME
-        traj[:,3] = 1.0
         return traj
 
     def sample_control(self, steering, vx):
@@ -205,7 +203,10 @@ class MppiController(Node):
                 target_speed = 0.0
 
             freq = 1/(time()-t0)
-            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f}')
+
+            traj_point = np.array(get_interpolated_traj_point(traj, x0)[0])
+
+            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f} max_weight = {np.max(weight_vec):.2f}, v_err {traj_point[3]*0.2 - vx:.1f}')
 
             self.last_steering = steering
 
@@ -216,7 +217,7 @@ class MppiController(Node):
             ackermann_msg.header.stamp = self.get_clock().now().to_msg()
 
             ackermann_msg.drive.steering_angle = steering
-            ackermann_msg.drive.speed = 1.0
+            ackermann_msg.drive.speed = target_speed
             self.drive_pub.publish(ackermann_msg)
 
             state_traj = rollout(x0, synthesized_control)
@@ -243,6 +244,8 @@ class MppiController(Node):
                 for i in range(len(steering_vec)):
                     plt.plot(steering_vec[i])
                 plt.show()
+                # how many are out of bound?
+                i#np.abs(steering_vec) > 0.99*self.s_max
 
                 vx_vec = traj_vec[:,:,3]
                 for i in range(len(vx_vec)):
@@ -350,7 +353,7 @@ def eval_cost(traj,state_traj, u):
                 #        + 0.001*(u_t[0]**2 + u_t[1]**2) +  ((jnp.abs(x[3]) + x[3])/2) * 10
         yaw_err = (x[4] - traj_point[2] + jnp.pi) % (2*jnp.pi) - jnp.pi
         dist_err = jnp.sqrt(jnp.abs(traj_point[0] - x[0])**2 +jnp.abs(traj_point[1] - x[1]))
-        this_cost =  0*dist_err**2 + 10*jnp.abs(yaw_err)**2 + 0*(traj_point[3] - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
+        this_cost =  5*dist_err**2 + 8*jnp.abs(yaw_err)**2 + 0.3*(traj_point[3]*0.2 - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
         return this_cost
     xx = state_traj[1:]
     uu = u
@@ -378,7 +381,7 @@ def dynamics(x,u):
     Iz = MppiController.Iz
     g = 9.81
     mu = MppiController.mu
-    h = MppiController.h
+    h = MppiController.h*0
     # kinematic bicycle
     f_kinematic = jnp.array([x[3]*jnp.cos(x[4]),
          x[3]*jnp.sin(x[4]),
@@ -408,40 +411,34 @@ def dynamics(x,u):
 def make_one_sample(steering, vx, seed):
     T = MppiController.T
     dt = MppiController.dt
+    idxs = jnp.arange(T)
     key = jax.random.PRNGKey(seed)
     # steering
     u0 = steering
     key, subkey = jax.random.split(key)
-    ts = jax.random.randint(subkey,shape=1, minval=1, maxval=T-1)[0]
+    ts = jax.random.randint(subkey,shape=1, minval=5, maxval=T-1)[0]
     key, subkey = jax.random.split(key)
     us = jax.random.uniform(subkey,shape=1, minval=MppiController.s_min, maxval=MppiController.s_max)[0]
     key, subkey = jax.random.split(key)
     uT = jax.random.uniform(subkey,shape=1, minval=MppiController.s_min, maxval=MppiController.s_max)[0]
-    # find coefficients for u(t) = a t^2 + bt + u0
-    detA = ts**2*T-T**2*ts
-    a = 1.0/detA * (T * (us-u0) - ts * (uT-u0) )
-    b = 1.0/detA * (-T**2 * (us-u0) + ts**2 * (uT-u0) )
-    # sample u(t), t = [0..T]
-    tt = jnp.linspace(0,T,T+1)
-    #steering_vec = a*tt**2 + b*tt + u0
-    #d_steering_dt = jnp.diff(steering_vec)/dt
-    d_steering_dt = (2*a*tt + b)/dt
+    s1 = (us-u0)/ts/dt
+    s2 = (uT-us)/(T-ts)/dt
+    d_steering_dt = jnp.where( idxs < ts, s1, s2 )
 
     # acceleration
-    u0 = 0
+    u0 = vx
+    vx_min = jnp.clip(vx - 1, 0.1, 6.0)
+    vx_max = jnp.clip(vx + 1, 0.1, 6.0)
     key, subkey = jax.random.split(key)
-    ts = jax.random.randint(subkey,shape=1, minval=1, maxval=T-1)[0]
+    ts = jax.random.randint(subkey,shape=1, minval=5, maxval=T-1)[0]
     key, subkey = jax.random.split(key)
-    us = jax.random.uniform(subkey,shape=1, minval=-3, maxval=3)[0]
+    us = jax.random.uniform(subkey,shape=1, minval=vx_min, maxval=vx_max)[0]
     key, subkey = jax.random.split(key)
-    uT = jax.random.uniform(subkey,shape=1, minval=-3, maxval=3)[0]
-    # find coefficients for u(t) = a t^2 + bt + u0
-    detA = ts**2*T-T**2*ts
-    a = 1.0/detA * (T * (us-u0) - ts * (uT-u0) )
-    b = 1.0/detA * (-T**2 * (us-u0) + ts**2 * (uT-u0) )
-    # sample u(t), t = [0..T]
-    d_speed_dt = a*tt**2 + b*tt + u0
-    d_speed_dt = jnp.clip(d_speed_dt, -3, 3)
+    uT = jax.random.uniform(subkey,shape=1, minval=vx_min, maxval=vx_max)[0]
+    s1 = (us-u0)/ts/dt
+    s2 = (uT-us)/(T-ts)/dt
+    d_speed_dt = jnp.where( idxs < ts, s1, s2 )
+
     return jnp.vstack([d_steering_dt, d_speed_dt]).T
 
 

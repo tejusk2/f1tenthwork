@@ -93,6 +93,7 @@ class LocalPlanner(Node):
                 point.pose.orientation.w = qw
                 point.longitudinal_velocity_mps = speed
                 traj_msg.points.append(point)
+
             self.planned_traj_pub.publish(traj_msg)
 
             # Convert to nav_msgs/Path
