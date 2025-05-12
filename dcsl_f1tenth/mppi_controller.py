@@ -211,7 +211,7 @@ class MppiController(Node):
 
             traj_point = np.array(get_interpolated_traj_point(traj, x0)[0])
 
-            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f} , v_err {traj_point[3]*0.7 - vx:.1f}')
+            self.get_logger().info(f'steering: {degrees(steering):.2f}, speed: {target_speed:.2f} freq: {freq:.1f} , v_err {traj_point[3] - vx:.1f}')
 
             self.last_steering = steering
 
@@ -358,7 +358,7 @@ def eval_cost(traj,state_traj, u):
                 #        + 0.001*(u_t[0]**2 + u_t[1]**2) +  ((jnp.abs(x[3]) + x[3])/2) * 10
         yaw_err = (x[4] - traj_point[2] + jnp.pi) % (2*jnp.pi) - jnp.pi
         dist_err = jnp.sqrt(jnp.abs(traj_point[0] - x[0])**2 +jnp.abs(traj_point[1] - x[1]))
-        this_cost =  5*dist_err**2 + 8*jnp.abs(yaw_err)**2 + 0.3*(traj_point[3]*0.7 - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
+        this_cost =  5*dist_err**2 + 8*jnp.abs(yaw_err)**2 + 0.3*(traj_point[3] - x[3])**2 + 1*(jnp.abs(x[3]-0.1)-(x[3]-0.1))
         return this_cost
     xx = state_traj[1:]
     uu = u
