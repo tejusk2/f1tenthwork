@@ -25,7 +25,7 @@ from scipy.optimize import minimize
 
 
 import tf_transformations
-from math import cos,sin,atan2,degrees,radians,atan
+from math import cos,sin,atan2,degrees,radians,atan,isnan
 from scipy.interpolate import splprep, splev,CubicSpline,interp1d
 from builtin_interfaces.msg import Time
 from VipPathOptimization.MapTrack import MapTrack
@@ -199,7 +199,7 @@ class StanleyController(Node):
             #steering_feedback = self.lateral_gain(vx_gain) * lateral_error + self.dlateral_gain(vx_gain) * d_lateral_error_dt + self.heading_gain(vx_gain) * heading_error + self.dheading_gain(vx_gain) * d_heading_error_dt
             # slow speed
             #steering_feedback = 0.0 * lateral_error + 0.0 * d_lateral_error_dt + 0.2 * heading_error + 0.0 * d_heading_error_dt
-            steering_feedback = 0.2 * lateral_error + 0.00 * d_lateral_error_dt + 0.3 * heading_error + 0.0 * d_heading_error_dt
+            steering_feedback = 0.3 * lateral_error + 0.00 * d_lateral_error_dt + 0.3 * heading_error + 0.0 * d_heading_error_dt
             # use kinematic model for feed forward steering
             wheelbase = 0.32
             steering_feedforward = (path_orientation - heading)
@@ -208,13 +208,14 @@ class StanleyController(Node):
             #steering = (path_orientation - heading) - ( np.clip( lateral_error * self.Pfun(abs(speed)) , -radians(10), radians(10)))
             steering = steering_feedforward - steering_feedback
             steering = (steering+np.pi)%(2*np.pi) -np.pi
-            #pdb.set_trace()
             tu.e('control')
 
             # TODO dynamically do 3 pass alg
-            target_speed = min(2.0, self.track.raceline_speed_s(car_s))
+            target_speed = float(self.track.raceline_speed_s(car_s))
+            target_speed = min(5.0,target_speed)
 
-            print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f}')
+
+            print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f} {target_speed}')
             self.debug_dict['lateral'].append(lateral_error)
             self.debug_dict['dlateral'].append(d_lateral_error_dt)
             self.debug_dict['heading'].append(heading_error)
