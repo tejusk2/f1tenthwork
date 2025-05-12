@@ -10,11 +10,13 @@ import matplotlib.pyplot as plt
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 from time import time,sleep
 
-from geometry_msgs.msg import PoseStamped, TransformStamped, PointStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped, PointStamped, PoseWithCovarianceStamped
 from ackermann_msgs.msg import AckermannDriveStamped
 from nav_msgs.msg import Odometry, Path
+from sensor_msgs.msg import LaserScan
 from tf2_ros import TransformListener, Buffer
 from tf2_ros.transform_broadcaster import TransformBroadcaster
 from tf2_ros import LookupException, ConnectivityException, ExtrapolationException
@@ -33,6 +35,7 @@ import bisect
 
 from TimeUtil import TimeUtil
 tu = TimeUtil(True)
+DEBUG = True
 
 class StanleyController(Node):
     def __init__(self):
@@ -58,23 +61,45 @@ class StanleyController(Node):
         # TF buffer and listener
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        qos = QoSProfile(
+            reliability=QoSReliabilityPolicy.BEST_EFFORT,
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=10
+        )
 
-        # for visualizing planned path in rviz
-        self.visual_path_pub = self.create_publisher(Path, '/visual_path', 1)
-
+        self.create_subscription(
+            LaserScan,
+            '/scan',
+            self.scan_callback,
+            qos
+        )
         self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
+        self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.initial_pose_callback,1)
+
         self.drive_pub = self.create_publisher(AckermannDriveStamped, '/drive', 1)
         # for visualization in rviz
         self.visual_control_pub = self.create_publisher(PointStamped, '/visual_control', 1)
+        # for visualizing planned path in rviz
+        self.visual_path_pub = self.create_publisher(Path, '/visual_path', 1)
         self.timer = self.create_timer(1/20, self.update_control)  # 50 Hz
         self.planner_traj = None
         self.odom = None
+        self.scan = None
         self.guess_s = None
 
+        if (DEBUG):
+            self.fig, self.ax = plt.subplots()
+            self.fig_lines = None
+            self.ax.set_aspect('equal', adjustable='datalim')
         self.debug_dict = {'lateral':[], 'dlateral':[],'heading':[],'dheading':[]}
 
+    def scan_callback(self, msg: LaserScan):
+        self.scan = msg
     def odom_callback(self, msg: Odometry):
         self.odom = msg
+    def initial_pose_callback(self, msg:PoseWithCovarianceStamped):
+        x,y,heading,vx,vy,yaw_rate = self.get_current_states()
+        self.guess_s = self.initial_guess((x,y))
 
     def get_current_states(self):
         # Lookup latest transform from global frame to base_link
@@ -90,21 +115,6 @@ class StanleyController(Node):
         vy = self.odom.twist.twist.linear.y
         yaw_rate = self.odom.twist.twist.angular.z
         return x,y,heading,vx,vy,yaw_rate
-
-    def get_ref_traj(self):
-        # decode planner local path
-        # find point closest to vehicle
-        def decode(point):
-            x = point.pose.position.x
-            y = point.pose.position.y
-            q = point.pose.orientation
-            _, _, yaw = tf_transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-            speed = point.longitudinal_velocity_mps
-            return (x,y,yaw,speed)
-
-        # NOTE only use first 50 points, currently 25 is around the car location, publish before and after to ensure continuity
-        traj = np.array([ decode(point) for point in self.planner_traj.points[:50] ])
-        return traj
 
     def publish_planned_path(self, min_idx):
         tu.s('gather')
@@ -140,10 +150,65 @@ class StanleyController(Node):
         path_msg.poses = [traj_to_pose(p) for p in traj]
         self.visual_path_pub.publish(path_msg)
 
+    def adjust_path(self, s):
+        scan = self.scan
+        angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
+        ranges = np.array(scan.ranges)
+        mask = np.isfinite(ranges)
+        ranges = ranges[mask]; angles = angles[mask]
+        xx = ranges * np.cos(angles)
+        yy = ranges * np.sin(angles)
+        points = np.stack((xx, yy), axis=1)
+        left_idx = np.argmin(np.abs(angles - np.pi / 2))
+        right_idx = np.argmin(np.abs(angles + np.pi / 2))
+        assert(left_idx > right_idx)
+        # biggest jump, as presume this to be when scan jumps from left to right boundary
+        gap_threshold = 0.5
+        gap = np.linalg.norm(np.diff(points,axis=0),axis=1)
+        max_gap_idx = np.argmax(gap)
+
+        right_gap = np.roll(gap, -right_idx)
+        right_end_idx = np.argmax(right_gap > gap_threshold)
+        if (right_end_idx == 0):
+            right_end_idx = (max_gap_idx - right_idx)%len(gap)
+        right_boundary = np.roll(points,-right_idx, axis=0)[:right_end_idx-1]
+
+        left_gap = np.roll(gap[::-1], -len(gap)+left_idx)
+        left_end_idx = np.argmax(left_gap > gap_threshold)
+        if (left_end_idx == 0):
+            left_end_idx = ( - max_gap_idx + left_idx)%len(gap)
+        left_boundary = np.roll(points[::-1], -len(gap)+left_idx, axis=0)[:left_end_idx]
+        '''
+        pdb.set_trace()
+        plt.plot(points[:,0], points[:,1])
+        plt.plot(left_boundary[:,0], left_boundary[:,1], 'ro')
+        plt.plot(right_boundary[:,0], right_boundary[:,1], 'go')
+        plt.show()
+        '''
+        if (DEBUG):
+            if (self.fig_lines is None):
+                self.fig_lines = []
+                self.fig_lines.append( self.ax.plot(points[:,0], points[:,1], '*')[0] )
+                self.fig_lines.append( self.ax.plot(left_boundary[:,0], left_boundary[:,1], 'ro')[0] )
+                self.fig_lines.append( self.ax.plot(right_boundary[:,0], right_boundary[:,1], 'go')[0] )
+            else:
+                self.fig_lines[0].set_data(points[:,0], points[:,1] )
+                self.fig_lines[1].set_data(left_boundary[:,0], left_boundary[:,1] )
+                self.fig_lines[2].set_data(right_boundary[:,0], right_boundary[:,1] )
+            self.ax.relim()
+            self.ax.autoscale_view()
+            plt.draw()
+            plt.pause(0.001)
+
+
+
 
     def update_control(self):
         if (self.odom is None):
-            self.get_logger().info('planner_traj and odom not ready')
+            self.get_logger().info('odom not ready')
+            return
+        if (self.scan is None):
+            self.get_logger().info('scan not ready')
             return
         try:
             tu.s()
@@ -164,6 +229,11 @@ class StanleyController(Node):
             d_fun = lambda u: np.linalg.norm(np.array(splev(u%self.track.raceline_len_m, self.track.raceline_s)).flatten() - np.array(coord))
             res = minimize(d_fun, x0 = self.guess_s, tol = 1e-5)
             self.guess_s = car_s = res.x[0] % self.track.raceline_len_m
+
+            # adjust path for laser scan
+            adjusted_path = self.adjust_path(car_s)
+
+
             # closest point on ref path
             path_point = np.array(splev(car_s, self.track.raceline_s)).flatten()
 
@@ -212,7 +282,7 @@ class StanleyController(Node):
 
             # TODO dynamically do 3 pass alg
             target_speed = float(self.track.raceline_speed_s(car_s))
-            target_speed = min(5.0,target_speed)
+            target_speed = min(2.0,target_speed)
 
 
             print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f} {target_speed}')
