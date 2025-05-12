@@ -35,7 +35,7 @@ import bisect
 
 from TimeUtil import TimeUtil
 tu = TimeUtil(True)
-DEBUG = True
+DEBUG = False
 
 class StanleyController(Node):
     def __init__(self):
@@ -116,7 +116,26 @@ class StanleyController(Node):
         yaw_rate = self.odom.twist.twist.angular.z
         return x,y,heading,vx,vy,yaw_rate
 
+    def publish_adjusted_path(self, adjusted_raceline):
+        path_msg = Path()
+        path_msg.header.frame_id = self.map_frame
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+        def traj_to_pose(u):
+            r = np.array(splev(u,adjusted_raceline))
+            pose = PoseStamped()
+            pose.header = path_msg.header
+            pose.pose.position.x = r[0]
+            pose.pose.position.y = r[1]
+            pose.pose.position.z = 0.0
+            pose.pose.orientation.w = 1.0  # Default orientation
+            return pose
+        uu = np.linspace(0,1)
+        path_msg.poses = [traj_to_pose(u) for u in uu]
+        self.visual_path_pub.publish(path_msg)
+        return
+
     def publish_planned_path(self, min_idx):
+        # publish "ADJUSTED" planned path
         tu.s('gather')
         N = self.track.r.shape[0]
         lookahead_steps = 40
@@ -150,14 +169,19 @@ class StanleyController(Node):
         path_msg.poses = [traj_to_pose(p) for p in traj]
         self.visual_path_pub.publish(path_msg)
 
-    def adjust_path(self, s):
+    def adjust_path(self, x0, car_s):
+        ''' x0: x,y,heading '''
+        adjust_margin = 1.0 # TODO param
+        lookahead = 3.0
+
         scan = self.scan
         angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
         ranges = np.array(scan.ranges)
         mask = np.isfinite(ranges)
         ranges = ranges[mask]; angles = angles[mask]
-        xx = ranges * np.cos(angles)
-        yy = ranges * np.sin(angles)
+        # transform to map frame
+        xx = x0[0] + ranges * np.cos(angles + x0[2])
+        yy = x0[1] + ranges * np.sin(angles + x0[2])
         points = np.stack((xx, yy), axis=1)
         left_idx = np.argmin(np.abs(angles - np.pi / 2))
         right_idx = np.argmin(np.abs(angles + np.pi / 2))
@@ -178,6 +202,44 @@ class StanleyController(Node):
         if (left_end_idx == 0):
             left_end_idx = ( - max_gap_idx + left_idx)%len(gap)
         left_boundary = np.roll(points[::-1], -len(gap)+left_idx, axis=0)[:left_end_idx]
+        R_ccw = np.array([[0,-1],[1,0]])
+        R_cw = np.array([[0,1],[-1,0]])
+
+        def closest_point_on_spline(pt, tck, u_samples):
+            spline_pts = np.array(splev(u_samples, tck)).T
+            dists = np.linalg.norm(spline_pts - pt, axis=1)
+            idx = np.argmin(dists)
+            r = spline_pts[idx]
+            return u_samples[idx], r
+
+
+        left_spline, _ = splprep(left_boundary.T, s=0)
+        right_spline, _ = splprep(right_boundary.T, s=0)
+
+        def adjust_point(point, dr):
+            ss = np.linspace(0,1, 50)
+
+            left_s, left_r = closest_point_on_spline(point, left_spline, ss)
+            ref_to_bdry = left_r - point
+            cross = np.cross(dr, ref_to_bdry)
+            if (cross < adjust_margin):
+                point = point + R_cw @ dr * (adjust_margin - cross)
+
+            right_s, right_r = closest_point_on_spline(point, right_spline, ss)
+            ref_to_bdry = right_r - point
+            cross = np.cross(dr, ref_to_bdry)
+            if (cross > -adjust_margin):
+                point = point + R_ccw @ dr * (adjust_margin + cross)
+
+            return point
+
+        ss = np.linspace(car_s, car_s+lookahead)
+        path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
+        d_path_point = np.diff(path_point, axis=0)
+        d_path_point = d_path_point / np.linalg.norm(d_path_point, axis=1)[:,None]
+        adjusted_path_point = np.array([adjust_point(p,dr) for p,dr in zip(path_point[:-1],d_path_point)])
+        adjusted_raceline, _ = splprep(adjusted_path_point.T, s=0)
+
         '''
         pdb.set_trace()
         plt.plot(points[:,0], points[:,1])
@@ -188,17 +250,23 @@ class StanleyController(Node):
         if (DEBUG):
             if (self.fig_lines is None):
                 self.fig_lines = []
-                self.fig_lines.append( self.ax.plot(points[:,0], points[:,1], '*')[0] )
+                self.fig_lines.append( self.ax.plot(points[:,0], points[:,1], 'k*')[0] )
                 self.fig_lines.append( self.ax.plot(left_boundary[:,0], left_boundary[:,1], 'ro')[0] )
-                self.fig_lines.append( self.ax.plot(right_boundary[:,0], right_boundary[:,1], 'go')[0] )
+                self.fig_lines.append( self.ax.plot(right_boundary[:,0], right_boundary[:,1], 'bo')[0] )
+                self.fig_lines.append( self.ax.plot(path_point[:,0], path_point[:,1], '--')[0] )
+                self.fig_lines.append( self.ax.plot(adjusted_path_point[:,0], adjusted_path_point[:,1], '-')[0] )
             else:
                 self.fig_lines[0].set_data(points[:,0], points[:,1] )
                 self.fig_lines[1].set_data(left_boundary[:,0], left_boundary[:,1] )
                 self.fig_lines[2].set_data(right_boundary[:,0], right_boundary[:,1] )
+                self.fig_lines[3].set_data(path_point[:,0], path_point[:,1])
+                self.fig_lines[4].set_data(adjusted_path_point[:,0], adjusted_path_point[:,1])
             self.ax.relim()
             self.ax.autoscale_view()
             plt.draw()
             plt.pause(0.001)
+
+        return adjusted_raceline
 
 
 
@@ -231,15 +299,15 @@ class StanleyController(Node):
             self.guess_s = car_s = res.x[0] % self.track.raceline_len_m
 
             # adjust path for laser scan
-            adjusted_path = self.adjust_path(car_s)
-
+            adjusted_raceline = self.adjust_path((x,y,heading), car_s)
+            d_fun = lambda u: np.linalg.norm(np.array(splev(u%self.track.raceline_len_m, self.track.raceline_s)).flatten() - np.array(coord))
 
             # closest point on ref path
-            path_point = np.array(splev(car_s, self.track.raceline_s)).flatten()
+            path_point = np.array(splev(0, adjusted_raceline)).flatten()
 
-            r =   np.array(splev(car_s,   self.track.raceline_s, der=0))
-            dr =  np.array(splev(car_s,  self.track.raceline_s, der=1))
-            ddr = np.array(splev(car_s, self.track.raceline_s, der=2))
+            r =   np.array(splev(0, adjusted_raceline, der=0))
+            dr =  np.array(splev(0, adjusted_raceline, der=1))
+            ddr = np.array(splev(0, adjusted_raceline, der=2))
             _norm = lambda x:np.linalg.norm(x)
             dr_norm = _norm(dr)
             # 1/R
@@ -282,15 +350,13 @@ class StanleyController(Node):
 
             # TODO dynamically do 3 pass alg
             target_speed = float(self.track.raceline_speed_s(car_s))
-            target_speed = min(2.0,target_speed)
-
+            target_speed = min(0.5,target_speed)
 
             print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f} {target_speed}')
             self.debug_dict['lateral'].append(lateral_error)
             self.debug_dict['dlateral'].append(d_lateral_error_dt)
             self.debug_dict['heading'].append(heading_error)
             self.debug_dict['dheading'].append(d_heading_error_dt)
-
 
             tu.s('publish ctrl')
             # publish command
@@ -314,7 +380,8 @@ class StanleyController(Node):
             tu.e('publish debug')
 
             ss = np.linspace(0,self.track.raceline_len_m,self.track.discretized_raceline_len)
-            self.publish_planned_path(bisect.bisect_left(ss,self.guess_s))
+            #self.publish_planned_path(bisect.bisect_left(ss,self.guess_s))
+            self.publish_adjusted_path(adjusted_raceline)
             tu.e()
 
 
@@ -348,10 +415,12 @@ def main(args=None):
         rclpy.spin(node)
     except (RuntimeError, KeyboardInterrupt):
         tu.summary()
+        '''
         plt.plot(node.debug_dict['lateral'], label='lateral')
         plt.plot(node.debug_dict['dlateral'], label='dlateral')
         plt.plot(node.debug_dict['heading'], label='heading')
         plt.plot(node.debug_dict['dheading'], label='dheading')
+        '''
         plt.legend()
         plt.show()
 
