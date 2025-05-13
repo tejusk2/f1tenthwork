@@ -38,13 +38,21 @@ import jax.numpy as jnp
 
 from TimeUtil import TimeUtil
 tu = TimeUtil(True)
-DEBUG = False
+DEBUG = True
 
 class StanleyController(Node):
     def __init__(self):
         super().__init__('stanley_controller')
-        # TODO put this in ros_param
+        # TODO put these in ros_param
+        # tf frame name for the map/global frame, 'sim_map' for simulation amd 'map' for experiment
         self.map_frame = 'sim_map'
+        # when we adjust a local planned path that's violation lidar boundary, how much margin do we give the adjusted path
+        self.adjust_margin = 0.5
+        # when we adjust local trajectory, how far do we look ahead
+        self.lookahead = 3.0
+        # when determining left/right boundary from lidar point cloud, how far apart do consecutive lidar hit need to be
+        # for us to consider the boundary is broken
+        self.gap_threshold = 0.5
 
         self.last_error_ts = time()
         self.last_lateral_error = 0
@@ -174,8 +182,9 @@ class StanleyController(Node):
 
     def adjust_path(self, x0, car_s):
         ''' x0: x,y,heading '''
-        adjust_margin = 1.0 # TODO param
-        lookahead = 3.0
+        adjust_margin = self.adjust_margin
+        lookahead = self.lookahead
+        gap_threshold = self.gap_threshold
 
         tu.s('bdry')
         scan = self.scan
@@ -190,8 +199,6 @@ class StanleyController(Node):
         left_idx = np.argmin(np.abs(angles - np.pi / 2))
         right_idx = np.argmin(np.abs(angles + np.pi / 2))
         assert(left_idx > right_idx)
-        # biggest jump, as presume this to be when scan jumps from left to right boundary
-        gap_threshold = 0.5
         gap = np.linalg.norm(np.diff(points,axis=0),axis=1)
         max_gap_idx = np.argmax(gap)
 
@@ -405,7 +412,7 @@ class StanleyController(Node):
             ackermann_msg.header.frame_id = ''
             ackermann_msg.header.stamp = self.get_clock().now().to_msg()
             ackermann_msg.drive.steering_angle = steering
-            ackermann_msg.drive.speed = target_speed
+            ackermann_msg.drive.speed = target_speed * 0 # FIXME
             self.drive_pub.publish(ackermann_msg)
             tu.e('publish ctrl')
 
@@ -447,141 +454,11 @@ class StanleyController(Node):
         self.get_logger().info('send stop command')
         return
 
-    def adjust_path(self, x0, car_s):
-        ''' x0: x,y,heading '''
-        adjust_margin = 1.0 # TODO param
-        lookahead = 3.0
-
-        tu.s('bdry')
-        scan = self.scan
-        angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
-        ranges = np.array(scan.ranges)
-        mask = np.isfinite(ranges)
-        ranges = ranges[mask]; angles = angles[mask]
-        # transform to map frame
-        xx = x0[0] + ranges * np.cos(angles + x0[2])
-        yy = x0[1] + ranges * np.sin(angles + x0[2])
-        points = np.stack((xx, yy), axis=1)
-        left_idx = np.argmin(np.abs(angles - np.pi / 2))
-        right_idx = np.argmin(np.abs(angles + np.pi / 2))
-        assert(left_idx > right_idx)
-        # biggest jump, as presume this to be when scan jumps from left to right boundary
-        gap_threshold = 0.5
-        gap = np.linalg.norm(np.diff(points,axis=0),axis=1)
-        max_gap_idx = np.argmax(gap)
-
-        right_gap = np.roll(gap, -right_idx)
-        right_end_idx = np.argmax(right_gap > gap_threshold)
-        if (right_end_idx == 0):
-            right_end_idx = (max_gap_idx - right_idx)%len(gap)
-        right_boundary = np.roll(points,-right_idx, axis=0)[:right_end_idx-1]
-
-        left_gap = np.roll(gap[::-1], -len(gap)+left_idx)
-        left_end_idx = np.argmax(left_gap > gap_threshold)
-        if (left_end_idx == 0):
-            left_end_idx = ( - max_gap_idx + left_idx)%len(gap)
-        left_boundary = np.roll(points[::-1], -len(gap)+left_idx, axis=0)[:left_end_idx]
-        R_ccw = np.array([[0,-1],[1,0]])
-        R_cw = np.array([[0,1],[-1,0]])
-
-        def closest_point_on_spline(pt, tck, u_samples):
-            spline_pts = np.array(splev(u_samples, tck)).T
-            dists = np.linalg.norm(spline_pts - pt, axis=1)
-            idx = np.argmin(dists)
-            r = spline_pts[idx]
-            return u_samples[idx], r
-
-        left_spline, _ = splprep(left_boundary.T, s=0)
-        right_spline, _ = splprep(right_boundary.T, s=0)
-        tu.e('bdry')
-
-        def adjust_point(point, dr):
-            ss = np.linspace(0,1, 20)
-
-            left_s, left_r = closest_point_on_spline(point, left_spline, ss)
-            ref_to_bdry = left_r - point
-            cross = np.cross(dr, ref_to_bdry)
-            if (cross < adjust_margin):
-                point = point + R_cw @ dr * (adjust_margin - cross)
-
-            right_s, right_r = closest_point_on_spline(point, right_spline, ss)
-            ref_to_bdry = right_r - point
-            cross = np.cross(dr, ref_to_bdry)
-            if (cross > -adjust_margin):
-                point = point + R_ccw @ dr * (adjust_margin + cross)
-            return point
-
-        def get_adjustment(point, dr):
-            ss = np.linspace(0,1, 50)
-            adjustment = 0 # R_ccw @ dr -> positive
-
-            left_s, left_r = closest_point_on_spline(point, left_spline, ss)
-            ref_to_bdry = left_r - point
-            cross = np.cross(dr, ref_to_bdry)
-            if (cross < adjust_margin):
-                adjustment = - (adjust_margin - cross)
-
-            right_s, right_r = closest_point_on_spline(point, right_spline, ss)
-            ref_to_bdry = right_r - point
-            cross = np.cross(dr, ref_to_bdry)
-            if (cross > -adjust_margin):
-                adjustment =  (adjust_margin + cross)
-            return adjustment
-
-        ss = np.linspace(car_s, car_s+lookahead)
-        path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
-        d_path_point = np.diff(path_point, axis=0)
-        d_path_point = d_path_point / np.linalg.norm(d_path_point, axis=1)[:,None]
-        tu.s('pre-adjustment')
-        adjustment = np.array([get_adjustment(p,dr) for p,dr in zip(path_point[:-1],d_path_point)])
-        tu.e('pre-adjustment')
-        # adjustment is like a sawtooth, we don't like that
-        tu.s('convexify')
-        for i in range(1,len(adjustment)-2):
-            if (adjustment[i] > 0 and adjustment[i] < adjustment[i-1] and adjustment[i] < adjustment[i+1]):
-                adjustment[i] = (adjustment[i-1] + adjustment[i+1])/2
-            elif (adjustment[i] < 0 and adjustment[i] > adjustment[i-1] and adjustment[i] > adjustment[i+1]):
-                adjustment[i] = (adjustment[i-1] + adjustment[i+1])/2
-        tu.e('convexify')
-
-        tu.s('post-adjustment')
-        tck, u = splprep([adjustment], u=np.arange(len(adjustment)), s=1)
-        adjustment = splev(u,tck)[0]
-        adjusted_path_point = (path_point[:-1].T + R_ccw @ d_path_point.T * adjustment).T
-        adjusted_raceline, _ = splprep(adjusted_path_point.T, s=0)
-        tu.e('post-adjustment')
-
-        '''
-        pdb.set_trace()
-        plt.plot(points[:,0], points[:,1])
-        plt.plot(left_boundary[:,0], left_boundary[:,1], 'ro')
-        plt.plot(right_boundary[:,0], right_boundary[:,1], 'go')
-        plt.show()
-        '''
-        if (DEBUG):
-            if (self.fig_lines is None):
-                self.fig_lines = []
-                self.fig_lines.append( self.ax.plot(points[:,0], points[:,1], 'k*')[0] )
-                self.fig_lines.append( self.ax.plot(left_boundary[:,0], left_boundary[:,1], 'ro')[0] )
-                self.fig_lines.append( self.ax.plot(right_boundary[:,0], right_boundary[:,1], 'bo')[0] )
-                self.fig_lines.append( self.ax.plot(path_point[:,0], path_point[:,1], '--')[0] )
-                self.fig_lines.append( self.ax.plot(adjusted_path_point[:,0], adjusted_path_point[:,1], '-')[0] )
-            else:
-                self.fig_lines[0].set_data(points[:,0], points[:,1] )
-                self.fig_lines[1].set_data(left_boundary[:,0], left_boundary[:,1] )
-                self.fig_lines[2].set_data(right_boundary[:,0], right_boundary[:,1] )
-                self.fig_lines[3].set_data(path_point[:,0], path_point[:,1])
-                self.fig_lines[4].set_data(adjusted_path_point[:,0], adjusted_path_point[:,1])
-            self.ax.relim()
-            self.ax.autoscale_view()
-            plt.draw()
-            plt.pause(0.001)
-
-        return adjusted_raceline
-
     def adjust_path_wrapper(self, x0, car_s):
-        adjust_margin = 1.0 # TODO param
-        lookahead = 3.0
+        adjust_margin = self.adjust_margin
+        lookahead = self.lookahead
+        gap_threshold = self.gap_threshold
+
         scan = self.scan
         angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
         ranges = np.array(scan.ranges)
@@ -589,7 +466,7 @@ class StanleyController(Node):
         ranges = ranges[mask]; angles = angles[mask]
         ss = np.linspace(car_s, car_s+lookahead)
         path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
-        adjustment, left_boundary, right_boundary = jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, car_s)
+        adjustment, left_boundary, right_boundary = jax_adjust_path(gap_threshold,adjust_margin, lookahead, angles, ranges, path_point, x0, car_s)
         adjustment = adjustment.block_until_ready()
         left_boundary = left_boundary.block_until_ready()
         right_boundary = right_boundary.block_until_ready()
@@ -634,7 +511,7 @@ class StanleyController(Node):
         return adjusted_raceline
 
 @jax.jit
-def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, car_s):
+def jax_adjust_path(gap_threshold, adjust_margin, lookahead, angles, ranges, path_point, x0, car_s):
     ''' x0: x,y,heading '''
     # transform to map frame
     xx = x0[0] + ranges * jnp.cos(angles + x0[2])
@@ -642,8 +519,6 @@ def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, ca
     points = jnp.stack((xx, yy), axis=1)
     left_idx = jnp.argmin(jnp.abs(angles - jnp.pi / 2))
     right_idx = jnp.argmin(jnp.abs(angles + jnp.pi / 2))
-    # biggest jump, as presume this to be when scan jumps from left to right boundary
-    gap_threshold = 0.5
     gap = jnp.linalg.norm(jnp.diff(points,axis=0),axis=1)
     max_gap_idx = jnp.argmax(gap)
 
@@ -689,7 +564,7 @@ def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, ca
         right_r = right_boundary_points[closest_idx]
         ref_to_bdry = right_r - point
         cross = jnp.cross(dr, ref_to_bdry)
-        adjustment = jnp.where(cross>-adjust_margin, (adjust_margin + cross), 0)
+        adjustment = jnp.where(cross>-adjust_margin, (adjust_margin + cross), adjustment)
         return adjustment
 
     d_path_point = jnp.diff(path_point, axis=0)
@@ -701,7 +576,8 @@ def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, ca
     is_max = jnp.logical_and(jnp.logical_and(a_mid < 0 , a_mid > a_prev) , a_mid > a_next)
     cond = jnp.logical_or(is_min , is_max)
     updated_adjustment = jnp.where(cond, (a_prev + a_next)/2, 0)
-    return jnp.concatenate([jnp.zeros(1), updated_adjustment, jnp.zeros(1)]), left_boundary_points, right_boundary_points
+    #return jnp.concatenate([jnp.zeros(1), updated_adjustment, jnp.zeros(1)]), left_boundary_points, right_boundary_points
+    return adjustment, left_boundary_points, right_boundary_points
 
 
 def main(args=None):
