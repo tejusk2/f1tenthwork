@@ -38,7 +38,7 @@ import jax.numpy as jnp
 
 from TimeUtil import TimeUtil
 tu = TimeUtil(True)
-DEBUG = True
+DEBUG = False
 
 class StanleyController(Node):
     def __init__(self):
@@ -589,10 +589,16 @@ class StanleyController(Node):
         ranges = ranges[mask]; angles = angles[mask]
         ss = np.linspace(car_s, car_s+lookahead)
         path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
-        adjustment = jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, car_s).block_until_ready()
-        pdb.set_trace()
+        adjustment, left_boundary, right_boundary = jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, car_s)
+        adjustment = adjustment.block_until_ready()
+        left_boundary = left_boundary.block_until_ready()
+        right_boundary = right_boundary.block_until_ready()
+
         tck, u = splprep([adjustment], u=np.arange(len(adjustment)), s=1)
         adjustment = splev(u,tck)[0]
+        R_ccw = jnp.array([[0,-1],[1,0]])
+        d_path_point = np.diff(path_point, axis=0)
+        d_path_point = d_path_point / np.linalg.norm(d_path_point, axis=1)[:,None]
         adjusted_path_point = (path_point[:-1].T + R_ccw @ d_path_point.T * adjustment).T
         adjusted_raceline, _ = splprep(adjusted_path_point.T, s=0)
 
@@ -604,6 +610,9 @@ class StanleyController(Node):
         plt.show()
         '''
         if (DEBUG):
+            xx = x0[0] + ranges * np.cos(angles + x0[2])
+            yy = x0[1] + ranges * np.sin(angles + x0[2])
+            points = np.stack((xx, yy), axis=1)
             if (self.fig_lines is None):
                 self.fig_lines = []
                 self.fig_lines.append( self.ax.plot(points[:,0], points[:,1], 'k*')[0] )
@@ -653,8 +662,6 @@ def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, ca
     left_boundary = jnp.roll(points[::-1], -len(gap)+left_idx, axis=0)
     cond = jnp.arange(len(points)) < left_end_idx
     left_boundary = jnp.where(cond[:,None], left_boundary, left_boundary[left_end_idx-1])
-    R_ccw = jnp.array([[0,-1],[1,0]])
-    R_cw = jnp.array([[0,1],[-1,0]])
 
     def resample(points):
         ''' resample to equidistance points '''
@@ -690,11 +697,11 @@ def jax_adjust_path(adjust_margin, lookahead, angles, ranges, path_point, x0, ca
     adjustment = jnp.array([get_adjustment(p,dr) for p,dr in zip(path_point[:-1],d_path_point)])
     # adjustment is like a sawtooth, we don't like that
     a_prev = adjustment[:-2]; a_mid = adjustment[1:-1]; a_next = adjustment[2:]
-    is_min = a_mid > 0 & a_mid < a_prev & a_mid < a_next
-    is_max = a_mid < 0 & a_mid > a_prev & a_mid > a_next
-    cond = is_min | is_max
+    is_min = jnp.logical_and(jnp.logical_and(a_mid > 0 , a_mid < a_prev) , a_mid < a_next)
+    is_max = jnp.logical_and(jnp.logical_and(a_mid < 0 , a_mid > a_prev) , a_mid > a_next)
+    cond = jnp.logical_or(is_min , is_max)
     updated_adjustment = jnp.where(cond, (a_prev + a_next)/2, 0)
-    return updated_adjustment
+    return jnp.concatenate([jnp.zeros(1), updated_adjustment, jnp.zeros(1)]), left_boundary_points, right_boundary_points
 
 
 def main(args=None):
