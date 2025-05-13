@@ -174,6 +174,7 @@ class StanleyController(Node):
         adjust_margin = 1.0 # TODO param
         lookahead = 3.0
 
+        tu.s('bdry')
         scan = self.scan
         angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
         ranges = np.array(scan.ranges)
@@ -212,12 +213,12 @@ class StanleyController(Node):
             r = spline_pts[idx]
             return u_samples[idx], r
 
-
         left_spline, _ = splprep(left_boundary.T, s=0)
         right_spline, _ = splprep(right_boundary.T, s=0)
+        tu.e('bdry')
 
         def adjust_point(point, dr):
-            ss = np.linspace(0,1, 50)
+            ss = np.linspace(0,1, 20)
 
             left_s, left_r = closest_point_on_spline(point, left_spline, ss)
             ref_to_bdry = left_r - point
@@ -230,15 +231,47 @@ class StanleyController(Node):
             cross = np.cross(dr, ref_to_bdry)
             if (cross > -adjust_margin):
                 point = point + R_ccw @ dr * (adjust_margin + cross)
-
             return point
+
+        def get_adjustment(point, dr):
+            ss = np.linspace(0,1, 50)
+            adjustment = 0 # R_ccw @ dr -> positive
+
+            left_s, left_r = closest_point_on_spline(point, left_spline, ss)
+            ref_to_bdry = left_r - point
+            cross = np.cross(dr, ref_to_bdry)
+            if (cross < adjust_margin):
+                adjustment = - (adjust_margin - cross)
+
+            right_s, right_r = closest_point_on_spline(point, right_spline, ss)
+            ref_to_bdry = right_r - point
+            cross = np.cross(dr, ref_to_bdry)
+            if (cross > -adjust_margin):
+                adjustment =  (adjust_margin + cross)
+            return adjustment
 
         ss = np.linspace(car_s, car_s+lookahead)
         path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
         d_path_point = np.diff(path_point, axis=0)
         d_path_point = d_path_point / np.linalg.norm(d_path_point, axis=1)[:,None]
-        adjusted_path_point = np.array([adjust_point(p,dr) for p,dr in zip(path_point[:-1],d_path_point)])
+        tu.s('pre-adjustment')
+        adjustment = np.array([get_adjustment(p,dr) for p,dr in zip(path_point[:-1],d_path_point)])
+        tu.e('pre-adjustment')
+        # adjustment is like a sawtooth, we don't like that
+        tu.s('convexify')
+        for i in range(1,len(adjustment)-2):
+            if (adjustment[i] > 0 and adjustment[i] < adjustment[i-1] and adjustment[i] < adjustment[i+1]):
+                adjustment[i] = (adjustment[i-1] + adjustment[i+1])/2
+            elif (adjustment[i] < 0 and adjustment[i] > adjustment[i-1] and adjustment[i] > adjustment[i+1]):
+                adjustment[i] = (adjustment[i-1] + adjustment[i+1])/2
+        tu.e('convexify')
+
+        tu.s('post-adjustment')
+        tck, u = splprep([adjustment], u=np.arange(len(adjustment)), s=1)
+        adjustment = splev(u,tck)[0]
+        adjusted_path_point = (path_point[:-1].T + R_ccw @ d_path_point.T * adjustment).T
         adjusted_raceline, _ = splprep(adjusted_path_point.T, s=0)
+        tu.e('post-adjustment')
 
         '''
         pdb.set_trace()
@@ -290,7 +323,6 @@ class StanleyController(Node):
             coord = np.array((x_lookahead, y_lookahead))
             tu.e('prep')
 
-            tu.s('path')
             if (self.guess_s is None):
                 self.guess_s = self.initial_guess(coord)
 
@@ -299,20 +331,26 @@ class StanleyController(Node):
             self.guess_s = car_s = res.x[0] % self.track.raceline_len_m
 
             # adjust path for laser scan
-            adjusted_raceline = self.adjust_path((x,y,heading), car_s)
-            d_fun = lambda u: np.linalg.norm(np.array(splev(u%self.track.raceline_len_m, self.track.raceline_s)).flatten() - np.array(coord))
+            #tu.s('path')
+            try:
+                adjusted_raceline = self.adjust_path((x,y,heading), car_s)
+                local_s = 0
+            except TypeError:
+                # for when there's not enough points to fit spline
+                adjusted_raceline = self.track.raceline_s
+                local_s = car_s
+            #tu.e('path')
 
             # closest point on ref path
-            path_point = np.array(splev(0, adjusted_raceline)).flatten()
+            path_point = np.array(splev(local_s, adjusted_raceline)).flatten()
 
-            r =   np.array(splev(0, adjusted_raceline, der=0))
-            dr =  np.array(splev(0, adjusted_raceline, der=1))
-            ddr = np.array(splev(0, adjusted_raceline, der=2))
+            r =   np.array(splev(local_s, adjusted_raceline, der=0))
+            dr =  np.array(splev(local_s, adjusted_raceline, der=1))
+            ddr = np.array(splev(local_s, adjusted_raceline, der=2))
             _norm = lambda x:np.linalg.norm(x)
             dr_norm = _norm(dr)
             # 1/R
             curvature = 1.0/(dr_norm**3/(dr_norm**2*_norm(ddr)**2 - np.sum(dr*ddr,axis=0)**2)**0.5)
-            tu.e('path')
 
             tu.s('control')
             path_tangent = dr.flatten()
@@ -420,9 +458,9 @@ def main(args=None):
         plt.plot(node.debug_dict['dlateral'], label='dlateral')
         plt.plot(node.debug_dict['heading'], label='heading')
         plt.plot(node.debug_dict['dheading'], label='dheading')
-        '''
         plt.legend()
         plt.show()
+        '''
 
     finally:
         node.destroy_node()
