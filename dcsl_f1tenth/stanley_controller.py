@@ -38,7 +38,7 @@ import jax.numpy as jnp
 
 from TimeUtil import TimeUtil
 tu = TimeUtil(True)
-DEBUG = True
+DEBUG = False
 
 class StanleyController(Node):
     def __init__(self):
@@ -197,6 +197,8 @@ class StanleyController(Node):
         yy_map = x0[1] + ranges * np.sin(angles + x0[2])
         points = np.stack((xx_map, yy_map), axis=1)
         gap = np.hstack([0,np.linalg.norm(np.diff(points,axis=0),axis=1)])
+        biggest_split_angle = np.clip(angles[np.argmax(gap)], -radians(70), radians(70))
+
         #limit = nt * d_angle * ranges
         limit = 0.1
         valid = gap < limit
@@ -214,30 +216,39 @@ class StanleyController(Node):
         smallest_idx_for_label = [np.argmax(labels==i) for i in range(1,total_labels+1)]
         smallest_angle_for_label = angles[smallest_idx_for_label]
         # starts from right
-        right_qualified_labels = np.arange(1,total_labels+1)[smallest_angle_for_label < -radians(35)]
-        right_counts = np.array([np.sum(labels==i) for i in right_qualified_labels])
-        right_qualified_labels =  right_qualified_labels[right_counts > 100]
+        split_angle = biggest_split_angle
+        right_qualified_labels = np.arange(1,total_labels+1)[smallest_angle_for_label < split_angle]
+        right_angle_mask = angles < split_angle
+        right_counts = np.array([np.sum(labels*right_angle_mask==i) for i in right_qualified_labels])
         if (len(right_qualified_labels) == 0):
-            self.get_logger().warn(f'no right segment identified')
+            self.get_logger().warn(f'no right segment qualified')
             right_label = None
         else:
             # find right-most segment that is long enough, and qualified
-            smallest_angle_segment_idx = np.argmin(smallest_angle_for_label[right_qualified_labels-1])
-            right_label = right_qualified_labels[smallest_angle_segment_idx]
+            #smallest_angle_segment_idx = np.argmin(smallest_angle_for_label[right_qualified_labels-1])
+            #right_label = right_qualified_labels[smallest_angle_segment_idx]
+            right_label = right_qualified_labels[np.argmax(right_counts)]
+            if (np.max(right_counts) < 100):
+                self.get_logger().warn(f'no right segment long enough')
+                right_label = None
 
         biggest_idx_for_label = [labels.shape[0] -1 - np.argmax(labels[::-1]==i) for i in range(1,total_labels+1)]
         biggest_angle_for_label = angles[biggest_idx_for_label]
         # start from left
-        left_qualified_labels = np.arange(1,total_labels+1)[biggest_angle_for_label > radians(35)]
-        left_counts = np.array([np.sum(labels==i) for i in left_qualified_labels])
-        left_qualified_labels = left_qualified_labels[left_counts > 100]
+        left_qualified_labels = np.arange(1,total_labels+1)[biggest_angle_for_label > split_angle]
+        left_angle_mask = angles > split_angle
+        left_counts = np.array([np.sum(labels*left_angle_mask==i) for i in left_qualified_labels])
         if (len(left_qualified_labels) == 0):
-            self.get_logger().warn(f'no left segment identified')
+            self.get_logger().warn(f'no left segment qualified')
             left_label = None
         else:
             # find left-most segment that is long enough, and qualified
-            largest_angle_segment_idx = np.argmax(biggest_angle_for_label[left_qualified_labels-1])
-            left_label = left_qualified_labels[largest_angle_segment_idx]
+            #largest_angle_segment_idx = np.argmax(biggest_angle_for_label[left_qualified_labels-1])
+            #left_label = left_qualified_labels[largest_angle_segment_idx]
+            left_label = left_qualified_labels[np.argmax(left_counts)]
+            if (np.max(left_counts) < 100):
+                self.get_logger().warn(f'no left segment long enough')
+                left_label = None
 
         # --- find centerline
         expected_track_width = 0.8
@@ -279,6 +290,9 @@ class StanleyController(Node):
             poly_centerline_xx_map = x0[0] + poly_centerline_xx_local * np.cos(x0[2]) - poly_centerline_yy_local * np.sin(x0[2])
             poly_centerline_yy_map = x0[1] + poly_centerline_xx_local * np.sin(x0[2]) + poly_centerline_yy_local * np.cos(x0[2])
             self.fig_lines.append( self.ax.plot(poly_centerline_xx_map, poly_centerline_yy_map, '-')[0] )
+
+            # plot split_angle
+            self.fig_lines.append( self.ax.plot([x0[0], x0[0] + 1.0*np.cos(x0[2]+split_angle)], [x0[1], x0[1] + 1.0*np.sin(x0[2]+split_angle)], '-')[0] )
 
             #centerline_xx_map = x0[0] + centerline_xx_local * np.cos(x0[2]) - centerline_yy_local * np.sin(x0[2])
             #centerline_yy_map = x0[1] + centerline_xx_local * np.sin(x0[2]) + centerline_yy_local * np.cos(x0[2])
