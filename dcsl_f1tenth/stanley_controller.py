@@ -45,7 +45,7 @@ class StanleyController(Node):
         super().__init__('stanley_controller')
         # TODO put these in ros_param
         # tf frame name for the map/global frame, 'sim_map' for simulation amd 'map' for experiment
-        self.map_frame = 'sim_map'
+        self.map_frame = 'map'
         # when we adjust a local planned path that's violation lidar boundary, how much margin do we give the adjusted path
         self.adjust_margin = 0.5
         # when we adjust local trajectory, how far do we look ahead
@@ -84,7 +84,7 @@ class StanleyController(Node):
             self.scan_callback,
             qos
         )
-        self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
+        self.create_subscription(Odometry, '/odom', self.odom_callback, 1)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.initial_pose_callback,1)
 
         self.drive_pub = self.create_publisher(AckermannDriveStamped, '/drive', 1)
@@ -115,7 +115,7 @@ class StanleyController(Node):
     def get_current_states(self):
         # Lookup latest transform from global frame to base_link
         trans: TransformStamped = self.tf_buffer.lookup_transform(
-            self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
+            self.map_frame, 'base_link', rclpy.time.Time())
         x = trans.transform.translation.x
         y = trans.transform.translation.y
         q = trans.transform.rotation
@@ -179,6 +179,120 @@ class StanleyController(Node):
             return pose
         path_msg.poses = [traj_to_pose(p) for p in traj]
         self.visual_path_pub.publish(path_msg)
+
+    def centerline_path(self, x0, car_s):
+        # max distance between two consecutive points to be considered in a segment
+        # this is scaled based on angle and range
+        # d_limit = d_angle * range * nt
+        nt = self.neighbor_threshold = 20.0
+
+        scan = self.scan
+        d_angle = (scan.angle_max - scan.angle_min) / (len(scan.ranges)-1)
+        angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
+        ranges = np.array(scan.ranges)
+        mask = np.logical_and(ranges > 0.05, ranges < 3.0)
+        ranges = ranges[mask]; angles = angles[mask]
+        # -- identify segments, with thresholds
+        xx_map = x0[0] + ranges * np.cos(angles + x0[2])
+        yy_map = x0[1] + ranges * np.sin(angles + x0[2])
+        points = np.stack((xx_map, yy_map), axis=1)
+        gap = np.hstack([0,np.linalg.norm(np.diff(points,axis=0),axis=1)])
+        #limit = nt * d_angle * ranges
+        limit = 0.1
+        valid = gap < limit
+        # label segments [1,1,0,0,2,2,2], etc.
+        starts = np.logical_and(valid , np.logical_not(np.roll(valid,1)))
+        starts[0] = valid[0]
+        labels = np.cumsum(starts)*valid
+        total_labels = np.max(labels)
+
+        # find left and right boundary
+        # start searching from right side (angle= -np.pi/2), find longest qualifying segment
+        # qualification: must START from right side
+        # NOTE the idx for label is not the same as the actual label, since idx=0 means label=1, label=0 is unpicked points
+        # it's ok if there's none (one side open)
+        smallest_idx_for_label = [np.argmax(labels==i) for i in range(1,total_labels+1)]
+        smallest_angle_for_label = angles[smallest_idx_for_label]
+        # starts from right
+        right_qualified_labels = np.arange(1,total_labels+1)[smallest_angle_for_label < -radians(35)]
+        right_counts = np.array([np.sum(labels==i) for i in right_qualified_labels])
+        right_qualified_labels =  right_qualified_labels[right_counts > 100]
+        if (len(right_qualified_labels) == 0):
+            self.get_logger().warn(f'no right segment identified')
+            right_label = None
+        else:
+            # find right-most segment that is long enough, and qualified
+            smallest_angle_segment_idx = np.argmin(smallest_angle_for_label[right_qualified_labels-1])
+            right_label = right_qualified_labels[smallest_angle_segment_idx]
+
+        biggest_idx_for_label = [labels.shape[0] -1 - np.argmax(labels[::-1]==i) for i in range(1,total_labels+1)]
+        biggest_angle_for_label = angles[biggest_idx_for_label]
+        # start from left
+        left_qualified_labels = np.arange(1,total_labels+1)[biggest_angle_for_label > radians(35)]
+        left_counts = np.array([np.sum(labels==i) for i in left_qualified_labels])
+        left_qualified_labels = left_qualified_labels[left_counts > 100]
+        if (len(left_qualified_labels) == 0):
+            self.get_logger().warn(f'no left segment identified')
+            left_label = None
+        else:
+            # find left-most segment that is long enough, and qualified
+            largest_angle_segment_idx = np.argmax(biggest_angle_for_label[left_qualified_labels-1])
+            left_label = left_qualified_labels[largest_angle_segment_idx]
+
+        # --- find centerline
+        expected_track_width = 0.8
+        xx_local = ranges * np.cos(angles)
+        yy_local = ranges * np.sin(angles)
+        right_line_xx_local = xx_local[labels==right_label]
+        right_line_yy_local = yy_local[labels==right_label] + expected_track_width/2
+        left_line_xx_local = xx_local[labels==left_label]
+        left_line_yy_local = yy_local[labels==left_label] - expected_track_width/2
+
+        centerline_xx_local = np.hstack([right_line_xx_local, left_line_xx_local])
+        centerline_yy_local = np.hstack([right_line_yy_local, left_line_yy_local])
+
+        idx_vec = np.argsort(centerline_xx_local)
+        centerline_xx_local = centerline_xx_local[idx_vec]
+        centerline_yy_local = centerline_yy_local[idx_vec]
+        coeffs = np.polyfit(centerline_xx_local, centerline_yy_local, deg = 4)
+        poly_centerline_xx_local = np.linspace(0, np.max(centerline_xx_local))
+        poly_centerline_yy_local = np.poly1d(coeffs)(poly_centerline_xx_local)
+
+        # visualize segments
+        if (DEBUG):
+            if (self.fig_lines is None):
+                self.fig_lines = []
+            for line in self.fig_lines:
+                if line in self.ax.lines:
+                    line.remove()
+            self.fig_lines.append( self.ax.plot(x0[0],x0[1], 'ko')[0] )
+            self.fig_lines.append( self.ax.plot(xx_map,yy_map, 'k*')[0] )
+            if (right_label is not None):
+                line_xx = xx_map[labels==right_label]
+                line_yy = yy_map[labels==right_label]
+                self.fig_lines.append( self.ax.plot(line_xx,line_yy, 'ro')[0] )
+            if (left_label is not None):
+                line_xx = xx_map[labels==left_label]
+                line_yy = yy_map[labels==left_label]
+                self.fig_lines.append( self.ax.plot(line_xx,line_yy, 'bo')[0] )
+
+            poly_centerline_xx_map = x0[0] + poly_centerline_xx_local * np.cos(x0[2]) - poly_centerline_yy_local * np.sin(x0[2])
+            poly_centerline_yy_map = x0[1] + poly_centerline_xx_local * np.sin(x0[2]) + poly_centerline_yy_local * np.cos(x0[2])
+            self.fig_lines.append( self.ax.plot(poly_centerline_xx_map, poly_centerline_yy_map, '-')[0] )
+
+            #centerline_xx_map = x0[0] + centerline_xx_local * np.cos(x0[2]) - centerline_yy_local * np.sin(x0[2])
+            #centerline_yy_map = x0[1] + centerline_xx_local * np.sin(x0[2]) + centerline_yy_local * np.cos(x0[2])
+            #self.fig_lines.append( self.ax.plot(centerline_xx_map, centerline_yy_map, 'go')[0] )
+
+            self.ax.relim()
+            self.ax.autoscale_view()
+            plt.draw()
+            plt.pause(0.001)
+
+
+        # do same for left side (angle = np.pi/2)
+        # find centerline using both boundaries, with expected track half width
+        # find centerline
 
     def adjust_path(self, x0, car_s):
         ''' x0: x,y,heading '''
@@ -339,6 +453,12 @@ class StanleyController(Node):
 
             # adjust path for laser scan
             tu.s('path')
+            # TODO check if reference path is worth adjusting, if too far, ignore and just follow centerline
+            adjusted_raceline = self.centerline_path((x,y,heading), car_s)
+            adjusted_raceline = self.track.raceline_s
+            local_s = car_s
+
+            '''
             try:
                 #adjusted_raceline = self.adjust_path((x,y,heading), car_s)
                 adjusted_raceline = self.adjust_path_wrapper((x,y,heading), car_s)
@@ -349,6 +469,7 @@ class StanleyController(Node):
                 local_s = car_s
                 self.get_logger().warn(e)
                 pdb.set_trace()
+            '''
             tu.e('path')
 
             # closest point on ref path
