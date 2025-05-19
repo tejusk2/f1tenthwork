@@ -45,7 +45,7 @@ class StanleyController(Node):
         super().__init__('stanley_controller')
         # TODO put these in ros_param
         # tf frame name for the map/global frame, 'sim_map' for simulation amd 'map' for experiment
-        self.map_frame = 'sim_map'
+        self.map_frame = 'map'
         # when we adjust a local planned path that's violation lidar boundary, how much margin do we give the adjusted path
         self.adjust_margin = 0.5
         # when we adjust local trajectory, how far do we look ahead
@@ -61,6 +61,7 @@ class StanleyController(Node):
         with open(os.path.join(BASEDIR,'asset/track.p'), 'rb') as f:
             self.track = pickle.load(f)
 
+        '''
         with open(os.path.join(BASEDIR,'asset','stanley_gains.p'), 'rb') as f:
             vv = np.linspace(1.0,6.0,600)
             gains = pickle.load(f)
@@ -68,6 +69,7 @@ class StanleyController(Node):
             self.dlateral_gain = interp1d(vv, np.clip(gains[:,1],0,1e5))
             self.heading_gain =  interp1d(vv, np.clip(gains[:,2],0,1e5))
             self.dheading_gain = interp1d(vv, np.clip(gains[:,3],0,1e5))
+        '''
 
         # TF buffer and listener
         self.tf_buffer = Buffer()
@@ -84,7 +86,8 @@ class StanleyController(Node):
             self.scan_callback,
             qos
         )
-        self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
+        #self.create_subscription(Odometry, '/ego_racecar/odom', self.odom_callback, 1)
+        self.create_subscription(Odometry, '/odom', self.odom_callback, 1)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.initial_pose_callback,1)
 
         self.drive_pub = self.create_publisher(AckermannDriveStamped, '/drive', 1)
@@ -114,8 +117,12 @@ class StanleyController(Node):
 
     def get_current_states(self):
         # Lookup latest transform from global frame to base_link
+        '''
         trans: TransformStamped = self.tf_buffer.lookup_transform(
             self.map_frame, 'ego_racecar/base_link', rclpy.time.Time())
+        '''
+        trans: TransformStamped = self.tf_buffer.lookup_transform(
+            self.map_frame, 'base_link', rclpy.time.Time())
         x = trans.transform.translation.x
         y = trans.transform.translation.y
         q = trans.transform.rotation
@@ -190,7 +197,8 @@ class StanleyController(Node):
         scan = self.scan
         angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
         ranges = np.array(scan.ranges)
-        mask = np.isfinite(ranges)
+        #mask = np.isfinite(ranges)
+        mask = np.logical_and(ranges < 10.0, ranges > 0.05)
         ranges = ranges[mask]; angles = angles[mask]
         # transform to map frame
         xx = x0[0] + ranges * np.cos(angles + x0[2])
@@ -349,6 +357,10 @@ class StanleyController(Node):
                 local_s = car_s
                 self.get_logger().warn(e)
                 pdb.set_trace()
+            '''
+            adjusted_raceline = self.track.raceline_s
+            local_s = car_s
+            '''
             tu.e('path')
 
             # closest point on ref path
@@ -398,9 +410,9 @@ class StanleyController(Node):
 
             # TODO dynamically do 3 pass alg
             target_speed = float(self.track.raceline_speed_s(car_s))
-            target_speed = min(0.5,target_speed)
+            target_speed = min(0.5,target_speed) # FIXME
 
-            print(f'vx={vx:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f} {target_speed}')
+            print(f'vx={vx:.1f}->{target_speed:.1f} steering: {degrees(steering):.2f}\t lateral/dlateral: {lateral_error:.2f}/{d_lateral_error_dt:.2f}, heading/dheading: {heading_error:.2f}/{d_heading_error_dt:.2f} deg freq = {1/(time()-t0):.0f} {target_speed}')
             self.debug_dict['lateral'].append(lateral_error)
             self.debug_dict['dlateral'].append(d_lateral_error_dt)
             self.debug_dict['heading'].append(heading_error)
@@ -412,8 +424,9 @@ class StanleyController(Node):
             ackermann_msg.header.frame_id = ''
             ackermann_msg.header.stamp = self.get_clock().now().to_msg()
             ackermann_msg.drive.steering_angle = steering
-            ackermann_msg.drive.speed = target_speed * 0 # FIXME
-            self.drive_pub.publish(ackermann_msg)
+            ackermann_msg.drive.speed = target_speed
+            #FIXME
+            #self.drive_pub.publish(ackermann_msg)
             tu.e('publish ctrl')
 
             # publish debug visualization
@@ -462,7 +475,8 @@ class StanleyController(Node):
         scan = self.scan
         angles = np.linspace(scan.angle_min, scan.angle_max, len(scan.ranges))
         ranges = np.array(scan.ranges)
-        mask = jnp.isfinite(ranges)
+        #mask = np.isfinite(ranges)
+        mask = np.logical_and(ranges < 10.0, ranges > 0.05)
         ranges = ranges[mask]; angles = angles[mask]
         ss = np.linspace(car_s, car_s+lookahead)
         path_point = np.array(splev(ss%self.track.raceline_len_m, self.track.raceline_s)).T
@@ -473,7 +487,7 @@ class StanleyController(Node):
 
         tck, u = splprep([adjustment], u=np.arange(len(adjustment)), s=1)
         adjustment = splev(u,tck)[0]
-        R_ccw = jnp.array([[0,-1],[1,0]])
+        R_ccw = np.array([[0,-1],[1,0]])
         d_path_point = np.diff(path_point, axis=0)
         d_path_point = d_path_point / np.linalg.norm(d_path_point, axis=1)[:,None]
         adjusted_path_point = (path_point[:-1].T + R_ccw @ d_path_point.T * adjustment).T
