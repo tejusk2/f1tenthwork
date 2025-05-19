@@ -3,6 +3,7 @@
 # for users to visualize in rviz
 
 import numpy as np
+import pdb
 
 import rclpy
 from rclpy.node import Node
@@ -10,6 +11,7 @@ from nav_msgs.msg import Odometry, Path
 from geometry_msgs.msg import Quaternion, Point, PoseStamped, Vector3
 from collections import deque
 from math import acos,sin,cos
+import matplotlib.pyplot as plt
 
 from tf_transformations import quaternion_matrix
 
@@ -39,6 +41,7 @@ class OdometryValidation(Node):
         # flags that we have enough
         self.odom_hist_ready = False
         self.vicon_hist_ready = False
+        self.longitudinal_scale_vec = []
 
     def odom_callback(self, msg):
         # due to unknown reasons, the time stamp for odom on f1tenth is wrong (likely because it had no access to internet)
@@ -56,7 +59,6 @@ class OdometryValidation(Node):
     def vicon_callback(self, msg):
         ts = self.get_clock().now().nanoseconds * 1e-9
         sim_time = to_sec(msg.header.stamp)
-        self.odom_hist.append(msg)
         self.vicon_hist.append(msg)
         while (len(self.vicon_hist)> 0 and to_sec(self.vicon_hist[0].header.stamp) < ts - self.duration - 1):
             self.vicon_hist.popleft()
@@ -162,9 +164,8 @@ class OdometryValidation(Node):
         if (not self.vicon_hist_ready or not self.odom_hist_ready):
             self.get_logger().info('waiting ...')
             return
-        tt = np.linspace(t.nanoseconds*1e-9-self.duration, t.nanoseconds*1e-9)
-        # DEBUG FIXME find out why we are extrapolating
-        to_sec(self.odom_hist.header.stamp)
+        time_margin = 0.1
+        tt = np.linspace(t.nanoseconds*1e-9-self.duration-time_margin, t.nanoseconds*1e-9-time_margin)
         odom_vec = [self.get_interpolated_odom_at_t(x, self.odom_hist) for x in tt]
         vicon_vec = [self.get_interpolated_odom_at_t(x, self.vicon_hist) for x in tt]
 
@@ -182,6 +183,7 @@ class OdometryValidation(Node):
 
         # play odometry path, converted to vicon frame, aligned at targectory beginning
         T = self.find_transformation(odom_vec[0], vicon_vec[0])
+
         path_msg = Path()
         path_msg.header.frame_id = "vicon"
         path_msg.header.stamp = t.to_msg()
@@ -197,6 +199,27 @@ class OdometryValidation(Node):
             pose.pose.position.z = pose_trans[2]
             path_msg.poses.append(pose)
         self.odom_visual_publisher.publish(path_msg)
+
+        # check longitudinal model, is encoder accurate
+        s_vicon = 0.0
+        last_point = vicon_vec[0].pose.pose.position
+        for msg in vicon_vec:
+            this_point = msg.pose.pose.position
+            ds = (last_point.x-this_point.x)**2 + (last_point.y-this_point.y)**2 + (last_point.z-this_point.z)**2
+            s_vicon += ds
+            last_point = this_point
+        s_odom = 0.0
+        last_point = odom_vec[0].pose.pose.position
+        for msg in odom_vec:
+            this_point = msg.pose.pose.position
+            ds = (last_point.x-this_point.x)**2 + (last_point.y-this_point.y)**2 + (last_point.z-this_point.z)**2
+            s_odom += ds
+            last_point = this_point
+        s_odom /= 1.331
+        ratio = s_odom/s_vicon
+        if (ratio < 2 and ratio > 0.5):
+            self.longitudinal_scale_vec.append(ratio)
+            self.get_logger().info(f'{s_odom/s_vicon, np.mean(self.longitudinal_scale_vec), np.std(self.longitudinal_scale_vec)}')
         return
 
 def main(args=None):
