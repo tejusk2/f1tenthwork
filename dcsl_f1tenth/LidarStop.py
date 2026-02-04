@@ -57,7 +57,7 @@ class LidarStop(Node):
         if r < 0.7:
             drive_msg.drive.speed = float(0)
         else:
-            drive_msg.drive.speed = float(-0.5)
+            drive_msg.drive.speed = float(1)
 
         # Publish the message.
         self.publisher_.publish(drive_msg)
