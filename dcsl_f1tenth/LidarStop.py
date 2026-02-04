@@ -14,7 +14,7 @@ class LidarStop(Node):
             '/scan',
             self.listener_callback,
             10)
-        self.subscription  # prevent unused variable warning
+        self.subscription 
         self._last_log_time = 0.0
 
         #publisher section
@@ -32,13 +32,10 @@ class LidarStop(Node):
         ys = (ranges[valid] * np.sin(angles[valid])) if valid.any() else np.array([])
 
         max_pts = 3000
-        # If more points than max, subsample for speed
         if xs.size > max_pts:
             idx = np.linspace(0, xs.size - 1, max_pts, dtype=int)
             xs = xs[idx]
             ys = ys[idx]
-        # Build points
-
         #calc front distance
         now = time.time()
         valid_idx = np.where(valid)[0] #choose a valid range of indices
@@ -50,9 +47,9 @@ class LidarStop(Node):
         drive_msg = AckermannDriveStamped()
         # Populate the message header with the current time.
         drive_msg.header.stamp = self.get_clock().now().to_msg()
-        drive_msg.header.frame_id = 'base_link'  # Or the appropriate frame for your robot
+        drive_msg.header.frame_id = 'base_link'  
 
-        # Populate the drive command with the calculated values.
+        # drive the robot if not less than 0.7 away
         drive_msg.drive.steering_angle = float(0)
         if r < 0.7:
             drive_msg.drive.speed = float(0)
@@ -62,7 +59,7 @@ class LidarStop(Node):
         # Publish the message.
         self.publisher_.publish(drive_msg)
 
-        #rate limiter for logging
+        #logging with rate_limiter
         if now - self._last_log_time >= 0.5:
             self.get_logger().info(f'front dist: r={r:.3f}')
             self._last_log_time = now
@@ -75,9 +72,6 @@ def main(args=None):
 
     rclpy.spin(lidarstop)
 
-    # Destroy the node explicitly
-    # (optional - otherwise it will be done automatically
-    # when the garbage collector destroys the node object)
     lidarstop.destroy_node()
     rclpy.shutdown()
 
