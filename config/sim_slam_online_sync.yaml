@@ -44,7 +44,7 @@ slam_toolbox:
     minimum_travel_heading: 0.5
     scan_buffer_size: 10
     scan_buffer_maximum_scan_distance: 10.0
-    link_match_minimum_response_fine: 0.1  
+    link_match_minimum_response_fine: 0.4  
     link_scan_maximum_distance: 1.5
     loop_search_maximum_distance: 3.0
     do_loop_closing: true 
@@ -65,7 +65,7 @@ slam_toolbox:
 
     # Scan Matcher Parameters
     distance_variance_penalty: 0.5      
-    angle_variance_penalty: 1.0    
+    angle_variance_penalty: 1.5    
 
     fine_search_angle_offset: 0.00349     
     coarse_search_angle_offset: 0.349   
