@@ -1,0 +1,11 @@
+<<<<<<< HEAD
+build/
+install/
+log/
+bags/
+*.bg
+=======
+__pycache__/
+*.p
+>>>>>>> tejuswork
+*.swp

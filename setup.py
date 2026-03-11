@@ -30,6 +30,12 @@ setup(
             'vicon = dcsl_f1tenth.vicon:main',
             'odometry_validation = dcsl_f1tenth.odometry_validation:main',
             'laser_guide = dcsl_f1tenth.LidarStop:main',
+            'turn_left = dcsl_f1tenth.turn_left:main',
+            'disparity_extender = dcsl_f1tenth.disparityExtender:main',
+            'watchdog = dcsl_f1tenth.watchdog:main',
+            'mapless_planner = dcsl_f1tenth.maplessPlanner:main',
+            'car_dispar = dcsl_f1tenth.carDisparity:main',
+            'map_dispar = dcsl_f1tenth.mapDispar:main'
         ],
     },
 )
