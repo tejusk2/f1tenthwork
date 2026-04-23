@@ -14,6 +14,8 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
+        (os.path.join('share', package_name, 'VipPathOptimization'), glob('dcsl_f1tenth/VipPathOptimization/*.p')),
+        (os.path.join('share', package_name, 'VipPathOptimization'), glob('dcsl_f1tenth/VipPathOptimization/*.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -35,7 +37,11 @@ setup(
             'watchdog = dcsl_f1tenth.watchdog:main',
             'mapless_planner = dcsl_f1tenth.maplessPlanner:main',
             'car_dispar = dcsl_f1tenth.carDisparity:main',
-            'map_dispar = dcsl_f1tenth.mapDispar:main'
+            'map_dispar = dcsl_f1tenth.mapDispar:main',
+            'offline_stanley = dcsl_f1tenth.offline_stanley:main',
+            'initial_pose_publisher = dcsl_f1tenth.initial_pose_publisher:main',
+            'global_path_visualizer = dcsl_f1tenth.global_path_visualizer:main',
+            'car_stanley = dcsl_f1tenth.car_stanley:main'
         ],
     },
 )

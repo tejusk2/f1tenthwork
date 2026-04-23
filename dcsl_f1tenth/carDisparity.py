@@ -6,7 +6,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 from ackermann_msgs.msg import AckermannDriveStamped
 from nav_msgs.msg import Odometry
-
+from visualization_msgs.msg import Marker
 
 
 #Def consts
@@ -45,6 +45,10 @@ class CarDisparity(Node):
         self.current_velocity = 1
         #publisher section
         self.publisher_ = self.create_publisher(AckermannDriveStamped, '/drive', 10)
+
+        self.marker_pub = self.create_publisher(Marker, '/heading_marker', 10)
+
+        self.mod_scan_pub = self.create_publisher(LaserScan, '/modified_scan', 10)
 
     
     def listener_callback(self, msg):
@@ -143,6 +147,63 @@ class CarDisparity(Node):
 
         # Publish the message.
         self.publisher_.publish(drive_msg)
+
+        self.publish_heading_marker(target_angle)
+
+        # --- RViz2 Modified Scan Visualization ---
+        mod_scan = LaserScan()
+        mod_scan.header.stamp = self.get_clock().now().to_msg()
+        mod_scan.header.frame_id = msg.header.frame_id  # Inherit the exact frame from the raw scan
+        
+        # Calculate the new spatial boundaries of the cropped array
+        mod_scan.angle_increment = angle_increment
+        mod_scan.angle_min = msg.angle_min + (start_idx * angle_increment)
+        mod_scan.angle_max = mod_scan.angle_min + (len(mutable_ranges) * angle_increment)
+        
+        # Inherit hardware parameters
+        mod_scan.time_increment = msg.time_increment
+        mod_scan.scan_time = msg.scan_time
+        mod_scan.range_min = msg.range_min
+        mod_scan.range_max = float(lookahead_limit) # Update max range to reflect your clip
+        
+        # Convert the NumPy array back to a standard Python list for the ROS 2 message
+        mod_scan.ranges = mutable_ranges.tolist()
+        
+        # Publish the modified scan
+        self.mod_scan_pub.publish(mod_scan)
+    
+    def publish_heading_marker(self, target_angle):
+        marker = Marker()
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.header.frame_id = 'ego_racecar/base_link'
+        marker.ns = 'heading_vector'
+        marker.id = 0
+        marker.type = Marker.ARROW
+        marker.action = Marker.ADD
+
+        # Start the arrow at the center of the rear axle (base_link origin)
+        marker.pose.position.x = 0.0
+        marker.pose.position.y = 0.0
+        marker.pose.position.z = 0.0
+
+        # Convert the calculated target_angle (yaw) into a quaternion
+        marker.pose.orientation.x = 0.0
+        marker.pose.orientation.y = 0.0
+        marker.pose.orientation.z = math.sin(target_angle / 2.0)
+        marker.pose.orientation.w = math.cos(target_angle / 2.0)
+
+        # Scale configures the dimensions of the arrow
+        marker.scale.x = 1.5  # Length (meters)
+        marker.scale.y = 0.1  # Width
+        marker.scale.z = 0.1  # Height
+
+        # Set color to highly visible green
+        marker.color.a = 1.0  # Alpha (opacity)
+        marker.color.r = 0.0
+        marker.color.g = 1.0
+        marker.color.b = 0.0
+
+        self.marker_pub.publish(marker)
 
         
     def odom_callback(self, msg):

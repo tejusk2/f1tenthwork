@@ -81,6 +81,7 @@ def generate_launch_description():
 
     declare_map_yaml_cmd = DeclareLaunchArgument(
         'map',
+        default_value='/home/tejus/dev/f1tenth/src/dcsl_f1tenth/dcsl_f1tenth/VipPathOptimization/maps/f1tenth_maps/maps/blackbox2021_1.yaml',
         description='Full path to map yaml file to load')
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
